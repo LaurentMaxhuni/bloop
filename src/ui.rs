@@ -30,6 +30,7 @@ use bloop::{
     secrets::{self, KeySource},
     storage,
     update::{self, Release, Version},
+    usage,
 };
 use iced::{
     Alignment, Element, Length, Padding, Size, Subscription, Task, Theme,
@@ -132,6 +133,9 @@ pub enum Message {
     Deadline(Instant),
     FullscreenPoll,
     PeekTest,
+    /// Re-read the coding tools' usage files (Usage page).
+    RefreshUsage,
+    UsageLoaded(Box<usage::Snapshot>),
     Frame(Instant),
     /// The conversation's scroll position or content size changed.
     Scrolled(scrollable::Viewport),
@@ -373,6 +377,11 @@ pub struct Island {
     update_failures: u32,
     /// The "ready" peek waits for a streaming reply to finish.
     update_peek_pending: bool,
+    /// The coding tools' usage, last read when the Usage page opened or Refresh was pressed.
+    usage: Option<usage::Snapshot>,
+    usage_loading: bool,
+    /// Reads the usage files; replaced in tests.
+    usage_reader: fn() -> usage::Snapshot,
     /// Starts the downloaded installer; replaced in tests.
     installer_launcher: fn(&std::path::Path) -> Result<(), String>,
     /// A newer release this copy can't install itself (Linux, not a writable AppImage).
@@ -481,6 +490,9 @@ impl Island {
             next_check: Instant::now() + Duration::from_secs(30),
             update_failures: 0,
             update_peek_pending: false,
+            usage: None,
+            usage_loading: false,
+            usage_reader: usage::read,
             installer_launcher: platform::launch_installer,
             release_page: None,
             can_self_update: platform::can_self_update,
@@ -799,6 +811,7 @@ impl Island {
                 | Message::Scrolled(_)
                 | Message::WorkArea(..)
                 | Message::JobDone(_)
+                | Message::UsageLoaded(_)
                 | Message::Deadline(_)
                 | Message::FullscreenPoll
                 | Message::Focus(..)
@@ -1645,7 +1658,34 @@ impl Island {
                 if page != self.page {
                     self.recording = None;
                 }
+                let entering_usage = page == AppPage::Usage && page != self.page;
                 self.page = page;
+                if entering_usage {
+                    return self.update(Message::RefreshUsage);
+                }
+            }
+            Message::RefreshUsage => {
+                if self.usage_loading {
+                    return Task::none();
+                }
+                self.usage_loading = true;
+                let read = self.usage_reader;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(read).await.unwrap_or_else(|e| {
+                            usage::Snapshot {
+                                codex: Err(e.to_string()),
+                                claude: Err(e.to_string()),
+                                taken_at: std::time::SystemTime::now(),
+                            }
+                        })
+                    },
+                    |snapshot| Message::UsageLoaded(Box::new(snapshot)),
+                );
+            }
+            Message::UsageLoaded(snapshot) => {
+                self.usage_loading = false;
+                self.usage = Some(*snapshot);
             }
             Message::SetTheme(theme) => return self.apply_live(|c| c.theme = theme),
             Message::SetContext(context) => return self.apply_live(|c| c.context = context),
@@ -5087,6 +5127,45 @@ mod tests {
         // Escape in the notch no longer walks back through settings pages.
         let _ = app.update(Message::Escape(app.window.unwrap()));
         assert_eq!(app.page, AppPage::Appearance);
+    }
+
+    fn fake_usage() -> usage::Snapshot {
+        usage::Snapshot {
+            codex: Ok(Some(usage::CodexLimits {
+                plan: Some("plus".into()),
+                primary: Some(usage::Window {
+                    used_percent: 95.0,
+                    window_minutes: 300,
+                    resets_at: Some(i64::MAX),
+                }),
+                secondary: None,
+                seen_at: None,
+            })),
+            claude: Err("Couldn't read".into()),
+            taken_at: std::time::SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn usage_page_reads_once_on_entry_and_renders_results() {
+        let mut app = ready();
+        app.usage_reader = fake_usage;
+        let _ = app.update(Message::OpenWindow);
+        let _ = app.update(Message::ShowPage(AppPage::Usage));
+        assert!(app.usage_loading, "opening the page starts a read");
+        // Refresh while a read is running doesn't start another.
+        let _ = app.update(Message::RefreshUsage);
+        assert!(app.usage_loading);
+        let _ = app.dashboard_view();
+        let _ = app.update(Message::UsageLoaded(Box::new(fake_usage())));
+        assert!(!app.usage_loading);
+        assert!(matches!(&app.usage, Some(s) if s.claude.is_err()));
+        let _ = app.dashboard_view();
+        // Staying on the page doesn't re-read; Refresh does.
+        let _ = app.update(Message::ShowPage(AppPage::Usage));
+        assert!(!app.usage_loading);
+        let _ = app.update(Message::RefreshUsage);
+        assert!(app.usage_loading);
     }
 
     #[test]

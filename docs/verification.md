@@ -1054,3 +1054,23 @@ back to a full parse otherwise. `longer_unrelated_text_replaces_the_old_reply` f
 without the guard and passes with it. The reviewer's split-point check (every two-way
 split of ten tricky inputs) matched a full parse everywhere; the one rendering
 difference, indented code blocks streamed in chunks, also appears at baseline `1425657`.
+
+
+## Coding-tool usage page (2026-11-29)
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
+- `usage` unit tests: last `token_count` wins; null limits and a cut first line are skipped;
+  newest session without limits falls back to an older one; missing folders are `None`; a passed
+  reset reads as 0 %; Claude totals split by 5 h / 7 d, duplicate lines count once, non-assistant
+  and malformed lines are ignored; RFC 3339 parsing checked against Python's `datetime`.
+- `usage_page_reads_once_on_entry_and_renders_results`: opening the page starts one read, Refresh
+  during a read is ignored, results and errors render.
+- Real files on the dev machine (release build, throwaway example, removed): Codex's 5-hour and
+  weekly windows read, each reset time inside its window's length; Claude Code totals non-zero
+  for both spans. About 0.3 s per read.
+- Claude de-duplication: in a real transcript, 23 of 41 replies were logged on several lines and
+  every copy carried identical usage, so keeping the first copy is exact.
+- Codex logs on that machine had two `limit_id`s: `codex` (the plan limit) and `premium` (always
+  null windows). Only `codex` (or no id) is read.
+- Not verified: the page on screen (the installed copy was running and only one bloop may run);
+  Linux paths; Codex's file layout on other Codex versions.

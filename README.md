@@ -103,12 +103,19 @@ Desktop notes:
   crown, party or wizard), shades, glasses or a monocle, a bow tie, scarf, robe or cape, and
   a body colour. **Surprise me** picks a random outfit. With reduced motion the text
   appears at once.
-- **App window.** Setup and settings live in a normal 900 × 620 window with Home, Appearance,
-  Model, Shortcut & startup and About pages. First launch walks you through setup; after that,
+- **App window.** Setup and settings live in a normal 900 × 620 window with Home, Chats, Appearance,
+  Model, Shortcut & startup, Usage and About pages. First launch walks you through setup; after that,
   the notch's settings icon or the tray's **Settings** bring it back. Closing it leaves bloop
   running; quit from the tray. The notch opens on the monitor you're working on when you use
   the shortcut. On **Shortcut & startup**, type a shortcut or click **Record** and press it
   (Ctrl, Alt or Super plus a key); Enter or Esc saves it.
+- **Usage.** The **Usage** page in the app window shows your coding tools' limits without
+  any network request. For **Codex** it shows the 5-hour and weekly limits (percent used and
+  when each resets) from Codex's own session logs, as of its last reply. For **Claude Code**
+  it shows tokens and replies over the last 5 hours and 7 days from its transcripts; Claude
+  Code doesn't save the plan's percent on disk, so there's no percent bar for it. The page reads
+  when you open it or press **Refresh**, never in the background. `CODEX_HOME` and
+  `CLAUDE_CONFIG_DIR` are respected.
 - **Updates.** bloop checks GitHub Releases 30 s after start and every 6 h (switchable); a
   failed check is retried after 5 min, then less often. It checks the download's SHA-256 and
   offers "Update ready — click to restart". Setup's log is `updates\install.log` in the data
@@ -150,6 +157,8 @@ With a local model bloop works fully offline. ChatGPT, Claude Code and Codex nee
 - No analytics or telemetry. If you select ChatGPT, Bloop sends your prompt and recent chat
   context to OpenAI and protects the account session with Windows DPAPI. Other chat content
   goes to the model you configured. You can turn off the GitHub update check in Settings.
+- The Usage page reads `~/.codex/sessions` and `~/.claude/projects` on this computer only.
+  It keeps the token and limit numbers and nothing from the transcripts, and stores nothing.
 - Prompts are limited to 8 KiB and replies to 128 KiB. Full chat keeps up to 12 recent complete
   turns within 32 KiB; the context selector can reduce this to three turns or no history.
   Interrupted replies stay visible but aren't sent back to the model.

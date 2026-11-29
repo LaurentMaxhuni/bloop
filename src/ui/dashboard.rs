@@ -16,6 +16,7 @@ use bloop::{
     config::{Coat, Eyewear, Hat, Look, Outfit},
     motion::Feel,
     update::Version,
+    usage::{self, ClaudeUsage, CodexLimits, Snapshot, Window},
 };
 use iced::{
     Alignment, Border, Element, Length, Task,
@@ -173,16 +174,18 @@ pub enum AppPage {
     Appearance,
     Model,
     Shortcut,
+    Usage,
     About,
 }
 
 impl AppPage {
-    const ALL: [AppPage; 6] = [
+    const ALL: [AppPage; 7] = [
         AppPage::Home,
         AppPage::Chats,
         AppPage::Appearance,
         AppPage::Model,
         AppPage::Shortcut,
+        AppPage::Usage,
         AppPage::About,
     ];
 
@@ -193,6 +196,7 @@ impl AppPage {
             AppPage::Appearance => "Appearance",
             AppPage::Model => "Model",
             AppPage::Shortcut => "Shortcut & startup",
+            AppPage::Usage => "Usage",
             AppPage::About => "About",
         }
     }
@@ -205,6 +209,7 @@ impl AppPage {
             AppPage::Appearance => Icon::Palette,
             AppPage::Model => Icon::Cpu,
             AppPage::Shortcut => Icon::SlidersHorizontal,
+            AppPage::Usage => Icon::Plug,
             AppPage::About => Icon::Info,
         }
     }
@@ -250,6 +255,7 @@ impl Island {
             AppPage::Appearance => self.appearance_page(),
             AppPage::Model => self.model_page(),
             AppPage::Shortcut => self.shortcut_page(),
+            AppPage::Usage => self.usage_page(),
             AppPage::About => self.about_page(),
         };
         let page = column![text(self.page.title()).size(22).font(MEDIUM), body]
@@ -1384,4 +1390,159 @@ impl Island {
         );
         page.into()
     }
+
+    fn usage_page(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let note = |s: String| text(s).size(12).color(t.muted_foreground);
+        let refresh = self.icon_action(
+            Icon::RefreshCw,
+            if self.usage_loading {
+                "Reading…"
+            } else {
+                "Refresh"
+            },
+            "Read the usage files again",
+            Variant::Outline,
+            (!self.usage_loading).then_some(Message::RefreshUsage),
+        );
+        let Some(snapshot) = &self.usage else {
+            return column![note("Reading your coding tools' usage…".into()), refresh]
+                .spacing(12)
+                .into();
+        };
+        column![
+            note(
+                "Read from the files Codex and Claude Code keep on this computer. \
+                 Nothing is sent anywhere, and only the numbers are read."
+                    .into()
+            ),
+            field("Codex", self.codex_usage(snapshot)),
+            field("Claude Code", self.claude_usage(snapshot)),
+            refresh,
+        ]
+        .spacing(20)
+        .into()
+    }
+
+    fn codex_usage(&self, snapshot: &Snapshot) -> Element<'_, Message> {
+        let t = self.tokens();
+        let note = |s: String| text(s).size(12).color(t.muted_foreground);
+        let limits: &CodexLimits = match &snapshot.codex {
+            Err(error) => return note(error.clone()).into(),
+            Ok(None) => {
+                return note("No Codex sessions with plan limits found yet.".into()).into();
+            }
+            Ok(Some(limits)) => limits,
+        };
+        let now = snapshot.taken_at;
+        let mut col = column![].spacing(10);
+        for window in [&limits.primary, &limits.secondary].into_iter().flatten() {
+            col = col.push(self.limit_row(window, now));
+        }
+        let mut seen = String::new();
+        if let Some(plan) = &limits.plan {
+            seen.push_str(&format!("{} plan · ", capitalize(plan)));
+        }
+        let age = limits
+            .seen_at
+            .and_then(|at| now.duration_since(at).ok())
+            .map_or_else(|| "unknown".into(), |d| usage::span(d.as_secs()));
+        seen.push_str(&format!("as of Codex's last reply, {age} ago"));
+        col.push(note(seen)).into()
+    }
+
+    fn limit_row(&self, window: &Window, now: std::time::SystemTime) -> Element<'_, Message> {
+        let t = self.tokens();
+        let percent = window.percent_at(now);
+        let reset = match window.resets_in(now) {
+            Some(secs) => format!("resets in {}", usage::span(secs)),
+            None if window.resets_at.is_some() => "reset since".into(),
+            None => String::new(),
+        };
+        let fill = if percent >= 90.0 {
+            t.destructive
+        } else {
+            t.primary
+        };
+        column![
+            row![
+                text(window.label()).size(13),
+                Space::new().width(Length::Fill),
+                text(format!("{percent:.0}% used")).size(13).font(MEDIUM),
+            ]
+            .align_y(Alignment::Center),
+            meter(t, percent, fill),
+            text(reset).size(12).color(t.muted_foreground),
+        ]
+        .spacing(4)
+        .into()
+    }
+
+    fn claude_usage(&self, snapshot: &Snapshot) -> Element<'_, Message> {
+        let t = self.tokens();
+        let note = |s: String| text(s).size(12).color(t.muted_foreground);
+        let claude: &ClaudeUsage = match &snapshot.claude {
+            Err(error) => return note(error.clone()).into(),
+            Ok(None) => return note("No Claude Code transcripts found.".into()).into(),
+            Ok(Some(claude)) => claude,
+        };
+        let line = |label: &'static str, totals: usage::Totals| {
+            row![
+                text(label).size(13),
+                Space::new().width(Length::Fill),
+                text(format!(
+                    "{} tokens · {} out · {} replies",
+                    usage::compact(totals.all()),
+                    usage::compact(totals.output),
+                    totals.replies
+                ))
+                .size(13),
+            ]
+            .align_y(Alignment::Center)
+        };
+        column![
+            line("Last 5 hours", claude.last_5h),
+            line("Last 7 days", claude.last_7d),
+            note(
+                "Claude Code doesn't save your plan's limit on disk, so this shows tokens, \
+                 not percent used. Totals include cache reads."
+                    .into()
+            ),
+        ]
+        .spacing(8)
+        .into()
+    }
+}
+
+/// A thin bar filled to `percent`.
+fn meter<'a>(t: style::Tokens, percent: f64, fill: iced::Color) -> Element<'a, Message> {
+    let filled = (percent.clamp(0.0, 100.0) * 10.0).round() as u16;
+    let bar = |color: iced::Color, portion: u16| {
+        container(Space::new())
+            .height(6)
+            .width(Length::FillPortion(portion))
+            .style(move |_: &iced::Theme| container::Style {
+                background: Some(color.into()),
+                border: Border {
+                    radius: 3.0.into(),
+                    ..Border::default()
+                },
+                ..Default::default()
+            })
+    };
+    let mut track = row![].spacing(0);
+    if filled > 0 {
+        track = track.push(bar(fill, filled));
+    }
+    if filled < 1000 {
+        track = track.push(bar(t.secondary, 1000 - filled));
+    }
+    track.width(Length::Fill).into()
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }

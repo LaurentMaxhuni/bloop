@@ -14,3 +14,4 @@ pub mod provider;
 pub mod secrets;
 pub mod storage;
 pub mod update;
+pub mod usage;

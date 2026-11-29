@@ -415,3 +415,27 @@ the full canvas, so moving from a short monitor to a tall one gives the full pan
 without a second placement, and the work-area report arrives in the same task that
 moved the window, so there is no extra resize mid-animation. Only Windows reports a
 height for now; Linux returns `None` and keeps its behaviour.
+
+
+## Coding-tool usage page (2026-11-29)
+
+The Usage page shows how much of their plans the user's coding tools have used. The numbers
+come from files those tools already write, not from bloop's own chats and not from the network:
+
+- **Codex** writes `token_count` events carrying `rate_limits` (`primary`/`secondary` with
+  `used_percent`, `window_minutes`, `resets_at`, plus `plan_type`) into
+  `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`. `usage::codex_limits` reads the last MiB of
+  the newest files (up to 20) and takes the last such event, so a new session that hasn't
+  reported yet falls back to the previous one. Only the `codex` limit id is read (another id,
+`premium`, appears with empty windows), and an unreadable file is skipped. A window whose `resets_at` has passed reads as 0 %.
+- **Claude Code** writes each reply's `message.usage` into `$CLAUDE_CONFIG_DIR/projects/**/*.jsonl`
+  (subagent transcripts included). It stores no limit percentage, so bloop sums tokens over the
+  last 5 hours and 7 days, de-duplicating by `(message.id, requestId)` because one reply is logged
+  on several lines. Files untouched for a week are skipped. Anthropic's usage endpoint would give
+  a percent but needs the user's Claude credentials and a network call, which the no-background-
+  network rule rules out.
+
+Reading happens on a blocking worker when the page opens and when Refresh is pressed: no timer,
+no file watcher, no new dependency (timestamps are parsed by hand rather than pulling in a date
+crate). Only numeric fields are deserialized; transcript text is never kept or written to SQLite.
+A full read of this machine's files took about 0.3 s in a release build.
