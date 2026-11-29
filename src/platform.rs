@@ -1556,6 +1556,7 @@ pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
 
 /// A microphone recording in progress (dictation). Audio arrives as 16 kHz mono f32,
 /// converted by Windows' audio engine. Dropping it stops the recording.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Recorder {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<Result<Vec<f32>, String>>>,

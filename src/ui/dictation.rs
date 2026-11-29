@@ -11,6 +11,23 @@ use iced::{
 };
 use std::sync::{Arc, Mutex};
 
+/// Runs `work` on a dedicated thread. Dictation steps can take seconds (opening the
+/// microphone, transcribing, waiting for modifier keys), and tokio's blocking pool is kept
+/// for CLI pipes (`bloop::cli::BLOCKING_THREADS`).
+async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("bloop-dictation".into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await
+        .map_err(|_| "Dictation stopped unexpectedly.".to_owned())?
+}
+
 /// Whisper language choices offered on the page (`auto` detects).
 const LANGUAGES: [(&str, &str); 12] = [
     ("auto", "Detect automatically"),
@@ -161,11 +178,7 @@ impl Island {
                 let window = self.dictation.window;
                 let typed = text.clone();
                 let typing = Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || platform::type_text(&typed, window))
-                            .await
-                            .map_err(|e| e.to_string())?
-                    },
+                    off_thread(move || platform::type_text(&typed, window)),
                     move |result| Message::Dictation(Action::Typed(result, text.clone())),
                 );
                 return Task::batch([unpin, typing]);
@@ -289,15 +302,11 @@ impl Island {
         d.window = platform::foreground_window();
         let slot = d.recorder.clone();
         Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let recorder = platform::Recorder::start()?;
-                    *slot.lock().unwrap() = Some(recorder);
-                    Ok(())
-                })
-                .await
-                .map_err(|e| e.to_string())?
-            },
+            off_thread(move || {
+                let recorder = platform::Recorder::start()?;
+                *slot.lock().unwrap() = Some(recorder);
+                Ok(())
+            }),
             |result| Message::Dictation(Action::Started(result)),
         )
     }
@@ -311,16 +320,12 @@ impl Island {
         let language = self.config.dictation_language.clone();
         let pin = self.present(Event::Pin(Some("Transcribing…".into())));
         let work = Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let recorder = slot.lock().unwrap().take().ok_or("Not recording.")?;
-                    let audio = recorder.finish()?;
-                    let model = model.ok_or("Storage is unavailable.")?;
-                    dictation::transcribe(&model, &audio, &language)
-                })
-                .await
-                .map_err(|e| e.to_string())?
-            },
+            off_thread(move || {
+                let recorder = slot.lock().unwrap().take().ok_or("Not recording.")?;
+                let audio = recorder.finish()?;
+                let model = model.ok_or("Storage is unavailable.")?;
+                dictation::transcribe(&model, &audio, &language)
+            }),
             |result| Message::Dictation(Action::Transcribed(result)),
         );
         Task::batch([pin, work])

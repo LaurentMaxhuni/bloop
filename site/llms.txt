@@ -24,7 +24,8 @@
 - Ollama (default http://127.0.0.1:11434, model qwen3:4b), the llama.cpp server, Unsloth Studio (http://127.0.0.1:8888), and any OpenAI-compatible /chat/completions endpoint such as LM Studio or vLLM.
 - ChatGPT: Sign in with ChatGPT in Settings → Model, then chat on the user's eligible ChatGPT plan through OpenAI's Responses API (`store: false`). One account at a time; the session is encrypted with Windows DPAPI, or kept in the keyring on Linux.
 - Claude Code and Codex CLIs, using the account the user is already signed in with, in chat-only mode.
-- bloop does not download or run a model itself. With a local model it works fully offline; ChatGPT, Claude Code and Codex need the internet.
+- bloop does not download or run a chat model itself. With a local model it works fully offline; ChatGPT, Claude Code and Codex need the internet.
+- Optional dictation (Windows) downloads a Whisper speech model once, on request, from Hugging Face (SHA-256 checked) and turns speech into text on the computer; audio never leaves it.
 
 ## Privacy and safety
 

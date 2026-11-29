@@ -1108,3 +1108,18 @@ difference, indented code blocks streamed in chunks, also appears at baseline `1
 - Not verified: typing into another app (that would mean driving the desktop with simulated keys,
   which AGENTS.md rules out); the full shortcut, mic, transcribe and type path on screen; CI's
   Windows image building whisper.cpp; Linux (not supported yet).
+
+### Review follow-up (2026-11-29)
+
+- Quick-command parsing sliced the original text at offsets from its lowercased copy, so
+  characters whose lowercase has a different byte length (`İ`, the Kelvin sign) could panic on
+  Send. Prefixes now match ASCII-case-insensitively on the original and words are lowercased one
+  by one; `case_changing_characters_dont_panic` covers it (it panicked before the fix).
+- Dictation steps (opening the microphone, transcribing, typing) run on their own threads instead
+  of tokio's blocking pool, which is capped at `cli::BLOCKING_THREADS` (4) with 3 held by a CLI
+  reply.
+- Checked: `GGML_NATIVE=OFF`, `GGML_AVX512=OFF`, `GGML_AVX2=ON` in the release build's CMake cache.
+  Dictation needs an AVX2 CPU. A peek doesn't take focus (only opening the notch calls
+  `gain_focus`), so the "Listening…" pill doesn't steal the window dictation types into.
+- Not checked: Linux clippy (cross-checking from Windows needs a Linux C compiler for
+  `aws-lc-sys`); `Recorder` now carries `allow(dead_code)` off Windows for that job.

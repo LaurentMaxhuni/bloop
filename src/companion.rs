@@ -121,30 +121,24 @@ pub fn parse_command(input: &str, now: i64, offset: i64) -> Option<Command> {
     let lower = trimmed.to_lowercase();
     // Byte offsets in `lower` match `trimmed` for ASCII prefixes; strip by length.
     let rest_after = |prefix: &str| -> Option<String> {
-        if lower.starts_with(prefix) && trimmed.is_char_boundary(prefix.len()) {
-            let rest = trimmed[prefix.len()..]
-                .trim_start_matches([':', ' ', '-'])
-                .trim();
-            (!rest.is_empty()).then(|| clip(rest))
-        } else {
-            None
+        let rest = strip_prefix_ascii(trimmed, prefix)?;
+        if !rest.starts_with([':', ' ', '-']) {
+            return None;
         }
+        let rest = rest.trim_start_matches([':', ' ', '-']).trim();
+        (!rest.is_empty()).then(|| clip(rest))
     };
     // A question is always chat, whatever it starts with.
     if trimmed.ends_with('?') {
         return None;
     }
     for prefix in ["todo", "to-do", "add task"] {
-        if let Some(rest) = rest_after(prefix)
-            && starts_cleanly(&lower, prefix)
-        {
+        if let Some(rest) = rest_after(prefix) {
             return Some(Command::Todo(rest));
         }
     }
     for prefix in ["note", "jot down", "jot"] {
-        if let Some(rest) = rest_after(prefix)
-            && starts_cleanly(&lower, prefix)
-        {
+        if let Some(rest) = rest_after(prefix) {
             return Some(Command::Note(rest));
         }
     }
@@ -159,14 +153,15 @@ pub fn parse_command(input: &str, now: i64, offset: i64) -> Option<Command> {
         }
         return None;
     }
-    let body = lower.strip_prefix("remind me")?;
-    let original = &trimmed[trimmed.len() - body.len()..];
-    parse_reminder(body, original, now, offset)
+    let original = strip_prefix_ascii(trimmed, "remind me")?;
+    parse_reminder(original, now, offset)
 }
 
-/// `todo` must be followed by a separator, so "today" or "notes are…" stay chat.
-fn starts_cleanly(lower: &str, prefix: &str) -> bool {
-    lower[prefix.len()..].starts_with([':', ' ', '-'])
+/// `text` without `prefix` when it starts with it, ignoring ASCII case.
+fn strip_prefix_ascii<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
 }
 
 fn clip(text: &str) -> String {
@@ -177,15 +172,17 @@ fn clip(text: &str) -> String {
     text[..end].to_owned()
 }
 
-/// `body` is lowercase, `original` the same text in its original case.
-fn parse_reminder(body: &str, original: &str, now: i64, offset: i64) -> Option<Command> {
+/// `original` is the text after "remind me", in its original case.
+fn parse_reminder(original: &str, now: i64, offset: i64) -> Option<Command> {
     // Accept "remind me to X at 6", "remind me at 6 to X", "remind me in 20 minutes to X",
     // "remind me tomorrow at 9am to X".
-    let words: Vec<&str> = body.split_whitespace().collect();
-    let owords: Vec<&str> = original.split_whitespace().collect();
-    if words.len() != owords.len() {
+    if !original.is_empty() && !original.starts_with(char::is_whitespace) {
         return None;
     }
+    let owords: Vec<&str> = original.split_whitespace().collect();
+    // Lowercased word by word, so both lists line up whatever lowercasing does to lengths.
+    let lowered: Vec<String> = owords.iter().map(|w| w.to_lowercase()).collect();
+    let words: Vec<&str> = lowered.iter().map(String::as_str).collect();
     // Find where the time phrase starts and ends.
     let mut best: Option<(usize, usize, i64)> = None;
     for start in 0..words.len() {
@@ -204,8 +201,8 @@ fn parse_reminder(body: &str, original: &str, now: i64, offset: i64) -> Option<C
     text.extend_from_slice(&owords[end..]);
     let mut text = text.join(" ");
     for lead in ["to ", "that ", "about ", "of "] {
-        if text.to_lowercase().starts_with(lead) {
-            text = text[lead.len()..].to_owned();
+        if let Some(rest) = strip_prefix_ascii(&text, lead) {
+            text = rest.to_owned();
             break;
         }
     }
@@ -728,6 +725,30 @@ mod tests {
         ] {
             assert_eq!(parse_command(input, now(), OFFSET), None, "{input}");
         }
+    }
+
+    #[test]
+    fn case_changing_characters_dont_panic() {
+        // 'İ' lowercases to 3 bytes from 2, the Kelvin sign 'K' to 1 byte from 3.
+        for input in [
+            "remind me İİİİİİİİİİİ at 6 to x",
+            "remind me KKKKKKKKKK at 6 to x",
+            "Remind me at 6 to call İpek",
+            "todo İİİ",
+            "tasK list",
+            "KKKKKKKKKKKKKKKKKKKK remind me",
+            "remindme at 6 to x",
+        ] {
+            let _ = parse_command(input, now(), OFFSET);
+        }
+        assert_eq!(
+            parse_command("Remind me at 6 to call İpek", now(), OFFSET),
+            Some(Command::Remind {
+                text: "call İpek".into(),
+                due: local(18, 0, 0)
+            })
+        );
+        assert_eq!(parse_command("remindme at 6 to x", now(), OFFSET), None);
     }
 
     #[test]
