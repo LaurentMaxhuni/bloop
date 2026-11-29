@@ -439,3 +439,26 @@ Reading happens on a blocking worker when the page opens and when Refresh is pre
 no file watcher, no new dependency (timestamps are parsed by hand rather than pulling in a date
 crate). Only numeric fields are deserialized; transcript text is never kept or written to SQLite.
 A full read of this machine's files took about 0.3 s in a release build.
+
+
+## Companion: reminders, to-dos, notes, habits, focus (2026-11-29)
+
+`bloop::companion` (library, no GUI or OS calls) owns four new tables in the existing SQLite file:
+`tasks` (a to-do; with `due` it is a reminder, `fired` once shown), `notes`, `habits` and
+`habit_days` (local day numbers, cascade on habit delete). Callers pass unix time and the local
+UTC offset (`platform::utc_offset_secs`: `GetTimeZoneInformation` on Windows, `localtime_r` on
+Linux), so parsing and day boundaries are tested with fixed clocks and no date crate is added.
+
+Notch quick commands are parsed locally before a prompt is sent (`parse_command`). They never
+reach a model, which keeps the "the model is never allowed tools" rule intact: the user's own
+typed command is the action, not model output. The grammar is deliberately small and anything
+ending in `?` is chat, so ordinary questions aren't swallowed.
+
+Reminders are event-driven: after each load the UI sleeps until the earliest unfired reminder,
+capped at 15 minutes so a PC that slept through the due time fires soon after waking (tokio's
+timer doesn't count suspended time). A generation counter drops stale sleeps. Due reminders are
+marked fired before the reload, so one can't be shown twice; reminders that came due while bloop
+was closed fire at the next start. Delivery is a normal peek, so the existing fullscreen and
+presentation hiding applies (confirmed as wanted). The focus timer is the same kind of sleep and
+only peeks; it does not close apps or block sites (that would be a destructive action needing
+approval each time).

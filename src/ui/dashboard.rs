@@ -170,6 +170,9 @@ pub(super) fn validate_shortcuts(config: &Config) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPage {
     Home,
+    Today,
+    Tasks,
+    Notes,
     Chats,
     Appearance,
     Model,
@@ -179,8 +182,11 @@ pub enum AppPage {
 }
 
 impl AppPage {
-    const ALL: [AppPage; 7] = [
+    const ALL: [AppPage; 10] = [
         AppPage::Home,
+        AppPage::Today,
+        AppPage::Tasks,
+        AppPage::Notes,
         AppPage::Chats,
         AppPage::Appearance,
         AppPage::Model,
@@ -192,6 +198,9 @@ impl AppPage {
     pub fn title(self) -> &'static str {
         match self {
             AppPage::Home => "Home",
+            AppPage::Today => "Today",
+            AppPage::Tasks => "Tasks",
+            AppPage::Notes => "Notes",
             AppPage::Chats => "Chats",
             AppPage::Appearance => "Appearance",
             AppPage::Model => "Model",
@@ -205,6 +214,9 @@ impl AppPage {
     pub fn icon(self) -> Icon {
         match self {
             AppPage::Home => Icon::Sparkles,
+            AppPage::Today => Icon::Star,
+            AppPage::Tasks => Icon::Check,
+            AppPage::Notes => Icon::Pencil,
             AppPage::Chats => Icon::MessagesSquare,
             AppPage::Appearance => Icon::Palette,
             AppPage::Model => Icon::Cpu,
@@ -251,6 +263,9 @@ impl Island {
         let t = self.tokens();
         let body = match self.page {
             AppPage::Home => self.home_page(),
+            AppPage::Today => self.today_page(),
+            AppPage::Tasks => self.tasks_page(),
+            AppPage::Notes => self.notes_page(),
             AppPage::Chats => self.chats_page(),
             AppPage::Appearance => self.appearance_page(),
             AppPage::Model => self.model_page(),

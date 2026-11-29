@@ -607,6 +607,48 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// The local clock's offset from UTC in seconds right now (east positive), including
+/// daylight saving. Errors count as UTC.
+pub fn utc_offset_secs() -> i64 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Time::{
+            GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+        };
+        let mut info = TIME_ZONE_INFORMATION::default();
+        // SAFETY: `info` is a valid, writable TIME_ZONE_INFORMATION for the call's duration.
+        let id = unsafe { GetTimeZoneInformation(&mut info) };
+        if id == TIME_ZONE_ID_INVALID {
+            return 0;
+        }
+        // 2 is TIME_ZONE_ID_DAYLIGHT.
+        let extra = if id == 2 {
+            info.DaylightBias
+        } else {
+            info.StandardBias
+        };
+        -i64::from(info.Bias + extra) * 60
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `time` with a null pointer only returns the time; `localtime_r` writes
+        // into the `tm` we own and reads `now`, both valid for the call.
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&now, &mut tm).is_null() {
+                0
+            } else {
+                tm.tm_gmtoff
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        0
+    }
+}
+
 /// True while a fullscreen app, presentation, or the lock screen should hide the notch.
 /// Errors count as "not fullscreen" so the notch is never stranded.
 pub fn fullscreen_active() -> bool {

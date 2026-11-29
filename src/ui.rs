@@ -1,5 +1,6 @@
 mod app_window;
 mod chats;
+mod companion;
 mod dashboard;
 mod jobs;
 mod onboarding;
@@ -133,6 +134,8 @@ pub enum Message {
     Deadline(Instant),
     FullscreenPoll,
     PeekTest,
+    /// To-dos, reminders, notes, habits and focus.
+    Companion(companion::Action),
     /// Re-read the coding tools' usage files (Usage page).
     RefreshUsage,
     UsageLoaded(Box<usage::Snapshot>),
@@ -380,6 +383,8 @@ pub struct Island {
     /// The coding tools' usage, last read when the Usage page opened or Refresh was pressed.
     usage: Option<usage::Snapshot>,
     usage_loading: bool,
+    /// To-dos, reminders, notes, habits and focus.
+    companion: companion::State,
     /// Reads the usage files; replaced in tests.
     usage_reader: fn() -> usage::Snapshot,
     /// Starts the downloaded installer; replaced in tests.
@@ -492,6 +497,7 @@ impl Island {
             update_peek_pending: false,
             usage: None,
             usage_loading: false,
+            companion: companion::State::default(),
             usage_reader: usage::read,
             installer_launcher: platform::launch_installer,
             release_page: None,
@@ -524,6 +530,7 @@ impl Island {
             chatgpt_models: Vec::new(),
             system_light: platform::light_theme_system(),
         };
+        let companion_load = companion::load(state.db_path.clone());
         (
             state,
             Task::batch([
@@ -537,6 +544,7 @@ impl Island {
                     Message::Loaded,
                 ),
                 Task::perform(chatgpt::status(), Message::ChatGptLoaded),
+                companion_load,
             ]),
         )
     }
@@ -1073,6 +1081,17 @@ impl Island {
                     || (self.input.trim().is_empty() && self.attachment.is_none())
                 {
                     return Task::none();
+                }
+                if self.attachment.is_none() && !self.editing {
+                    let command = bloop::companion::parse_command(
+                        &self.input,
+                        model::unix_seconds(),
+                        platform::utc_offset_secs(),
+                    );
+                    if let Some(command) = command {
+                        self.input.clear();
+                        return self.run_command(command);
+                    }
                 }
                 let prompt = match &self.attachment {
                     Some((text, _)) => model::with_attachment(&self.input, text),
@@ -1664,6 +1683,7 @@ impl Island {
                     return self.update(Message::RefreshUsage);
                 }
             }
+            Message::Companion(action) => return self.companion_action(action),
             Message::RefreshUsage => {
                 if self.usage_loading {
                     return Task::none();
@@ -5127,6 +5147,64 @@ mod tests {
         // Escape in the notch no longer walks back through settings pages.
         let _ = app.update(Message::Escape(app.window.unwrap()));
         assert_eq!(app.page, AppPage::Appearance);
+    }
+
+    #[test]
+    fn notch_commands_run_locally_instead_of_sending() {
+        let mut app = ready();
+        let _ = app.update(Message::OpenClick);
+        app.input = "remind me in 20 minutes to check the oven".into();
+        let _ = app.update(Message::Send);
+        assert!(
+            app.request.is_none(),
+            "a quick command never reaches the model"
+        );
+        assert!(app.input.is_empty());
+        assert!(app.status.starts_with("Reminder set for"), "{}", app.status);
+        app.input = "todo buy milk".into();
+        let _ = app.update(Message::Send);
+        assert_eq!(app.status, "Added to your to-dos");
+        // Ordinary questions still go to the model.
+        app.input = "remind me what a monad is".into();
+        let _ = app.update(Message::Send);
+        assert!(app.request.is_some());
+    }
+
+    #[test]
+    fn due_reminders_peek_once_and_stale_timers_do_nothing() {
+        use bloop::companion::{Data, Task as Todo};
+        let mut app = ready();
+        let due = model::unix_seconds() - 5;
+        let _ = app.update(Message::Companion(companion::Action::Loaded(Ok(Data {
+            tasks: vec![Todo {
+                id: 1,
+                text: "Stretch".into(),
+                due: Some(due),
+                done: false,
+                fired: false,
+            }],
+            ..Data::default()
+        }))));
+        assert_eq!(app.presence.state(), State::Peek);
+        assert_eq!(app.companion.notice, "Reminder: Stretch");
+        // A timer from before the reminder fired is ignored.
+        app.companion.notice.clear();
+        let _ = app.update(Message::Companion(companion::Action::ReminderTimer(0)));
+        assert!(app.companion.notice.is_empty());
+    }
+
+    #[test]
+    fn focus_runs_and_can_stop() {
+        let mut app = ready();
+        let _ = app.update(Message::Companion(companion::Action::StartFocus(25 * 60)));
+        assert!(app.companion.focus_until.is_some());
+        assert_eq!(app.presence.state(), State::Peek);
+        let _ = app.update(Message::Companion(companion::Action::StopFocus));
+        assert!(app.companion.focus_until.is_none());
+        for page in [AppPage::Today, AppPage::Tasks, AppPage::Notes] {
+            let _ = app.update(Message::ShowPage(page));
+            let _ = app.dashboard_view();
+        }
     }
 
     fn fake_usage() -> usage::Snapshot {

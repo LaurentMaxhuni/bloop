@@ -103,12 +103,24 @@ Desktop notes:
   crown, party or wizard), shades, glasses or a monocle, a bow tie, scarf, robe or cape, and
   a body colour. **Surprise me** picks a random outfit. With reduced motion the text
   appears at once.
-- **App window.** Setup and settings live in a normal 900 × 620 window with Home, Chats, Appearance,
-  Model, Shortcut & startup, Usage and About pages. First launch walks you through setup; after that,
+- **App window.** Setup and settings live in a normal 900 × 620 window with Home, Today, Tasks, Notes,
+  Chats, Appearance, Model, Shortcut & startup, Usage and About pages. First launch walks you through setup; after that,
   the notch's settings icon or the tray's **Settings** bring it back. Closing it leaves bloop
   running; quit from the tray. The notch opens on the monitor you're working on when you use
   the shortcut. On **Shortcut & startup**, type a shortcut or click **Record** and press it
   (Ctrl, Alt or Super plus a key); Enter or Esc saves it.
+- **Reminders, to-dos and notes from the notch.** Type `remind me at 6 to call Sam`,
+  `remind me in 20 minutes to check the oven`, `remind me tomorrow at 9am to …`, `todo buy milk`
+  or `note the wifi code is 1234` and press Enter. bloop handles these itself (they never go to a
+  model) and confirms in the pill. When a reminder is due the notch peeks out with it (while a
+  fullscreen app is up it waits, like other peeks). Anything ending in `?` is always a question
+  for the model. A bare `at 6` means whichever of 6:00 and 18:00 comes next.
+- **Today, Tasks and Notes pages.** **Today** shows the day's plan (overdue first, then timed
+  items, then undated to-dos), your habits with streaks, and a focus timer (25, 50 or 15 minutes;
+  `focus` or `focus for 40 minutes` in the notch starts one; the notch peeks when it ends).
+  **Tasks** adds to-dos with an optional time (`6pm`, `in 20m`, `tomorrow 9am`) and offers
+  **Snooze 10m** on fired reminders. **Notes** adds, edits and deletes notes. All of it lives in
+  bloop's SQLite file.
 - **Usage.** The **Usage** page in the app window shows your coding tools' limits without
   any network request. For **Codex** it shows the 5-hour and weekly limits (percent used and
   when each resets) from Codex's own session logs, as of its last reply. For **Claude Code**

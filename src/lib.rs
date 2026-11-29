@@ -1,5 +1,6 @@
 pub mod chatgpt;
 pub mod cli;
+pub mod companion;
 pub mod config;
 pub mod diagnose;
 pub mod export;

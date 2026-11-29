@@ -1074,3 +1074,17 @@ difference, indented code blocks streamed in chunks, also appears at baseline `1
   null windows). Only `codex` (or no id) is read.
 - Not verified: the page on screen (the installed copy was running and only one bloop may run);
   Linux paths; Codex's file layout on other Codex versions.
+
+
+## Companion (2026-11-29)
+
+- `companion` unit tests: reminder phrases (at / in / tomorrow / tonight, 12- and 24-hour clocks,
+  bare hours choosing the next of AM/PM), non-commands and questions stay chat, to-do / note / focus
+  parsing, the due-time field, time formatting, civil dates and weekdays checked against Python,
+  habit streaks, and a SQLite round trip (add, fire, snooze, plan, notes edit, habit toggle and
+  cascade delete).
+- UI state tests: quick commands don't start a model request and confirm in the status line; an
+  ordinary question still sends; a due reminder peeks with its text; a stale reminder timer does
+  nothing; focus starts (peek) and stops; Today, Tasks and Notes render.
+- Not verified: the pages and peeks on screen; the reminder firing on wall-clock time after a real
+  sleep/resume; Linux.
