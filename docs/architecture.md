@@ -462,3 +462,36 @@ was closed fire at the next start. Delivery is a normal peek, so the existing fu
 presentation hiding applies (confirmed as wanted). The focus timer is the same kind of sleep and
 only peeks; it does not close apps or block sites (that would be a destructive action needing
 approval each time).
+
+
+## Dictation (2026-11-29)
+
+Speech to text runs on the user's computer with whisper.cpp through `whisper-rs` (pinned
+`=0.16.0`). Alternatives considered: a user-run Whisper server (no setup-free path), OpenAI's
+transcription API (voice leaves the machine) and Windows voice typing (Microsoft's online service
+plus a simulated Win+H). The user chose bundled local Whisper.
+
+- **Build.** whisper.cpp needs CMake and libclang, so it is the optional `dictation` feature:
+  `cargo test` still works without a C++ setup, and CI's Windows job builds and tests with it.
+  `.cargo/config.toml` sets `GGML_NATIVE=OFF` so release builds target AVX2, not the CI machine's
+  CPU. Linux doesn't enable it yet (no capture code there).
+- **Model.** Tiny, Base (default) or Small multilingual GGML files, downloaded only when the user
+  presses Download, streamed to `<data>/models/*.part`, checked for exact size and a pinned
+  SHA-256, then renamed. A model counts as installed when the file has the expected size. The
+  model is loaded for each dictation and dropped afterwards, so nothing stays resident while idle.
+- **Capture.** WASAPI shared mode on the default microphone with
+  `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY`, so Windows delivers 16 kHz mono float directly.
+  An event-driven worker thread (100 ms wait so stop is prompt) runs only while recording, which
+  is capped at 2 minutes.
+- **Shortcuts.** Two more global-hotkey slots (type into the app in front; dictate into bloop's
+  prompt). Those slots report press and release, which enables hold-to-talk; a setting switches
+  to tap-to-toggle. A release that arrives while the microphone is still opening is remembered.
+  Both are off until the first model download, which sets Ctrl+Alt+D and Ctrl+Alt+Shift+D.
+- **Output.** The prompt target appends to the notch input and opens the notch. The app target
+  types Unicode key events with `SendInput`, so the clipboard is not touched. Typing only goes to
+  the window that was in front when the shortcut was pressed. bloop first waits for Ctrl, Alt,
+  Shift and Windows to be let go so the text can't trigger shortcuts. If typing isn't possible,
+  the text goes to the clipboard. This is the user's own speech typed at their request, not model
+  output, so the "no tools for the model" rule is unaffected.
+- **Feedback.** A new presence event, `Pin`, keeps "Listening…" or "Transcribing…" in the pill
+  until it's released.

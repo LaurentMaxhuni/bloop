@@ -2,6 +2,7 @@ mod app_window;
 mod chats;
 mod companion;
 mod dashboard;
+mod dictation;
 mod jobs;
 mod onboarding;
 mod rich;
@@ -112,7 +113,8 @@ pub enum Message {
     /// Linux: the hidden notch has its window type and can be shown.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NotchPrepared(window::Id),
-    Loaded(Result<storage::Loaded, String>),
+    /// Boxed: `Loaded` (settings included) is much larger than the other messages.
+    Loaded(Box<Result<storage::Loaded, String>>),
     /// A queued storage job finished (see `jobs`).
     JobDone(jobs::Done),
     Platform(platform::Event),
@@ -136,6 +138,8 @@ pub enum Message {
     PeekTest,
     /// To-dos, reminders, notes, habits and focus.
     Companion(companion::Action),
+    /// Dictation shortcuts, recording, transcription and the Dictation page.
+    Dictation(dictation::Action),
     /// Re-read the coding tools' usage files (Usage page).
     RefreshUsage,
     UsageLoaded(Box<usage::Snapshot>),
@@ -385,6 +389,7 @@ pub struct Island {
     usage_loading: bool,
     /// To-dos, reminders, notes, habits and focus.
     companion: companion::State,
+    dictation: dictation::State,
     /// Reads the usage files; replaced in tests.
     usage_reader: fn() -> usage::Snapshot,
     /// Starts the downloaded installer; replaced in tests.
@@ -498,6 +503,7 @@ impl Island {
             usage: None,
             usage_loading: false,
             companion: companion::State::default(),
+            dictation: dictation::State::default(),
             usage_reader: usage::read,
             installer_launcher: platform::launch_installer,
             release_page: None,
@@ -541,7 +547,7 @@ impl Island {
                             .await
                             .map_err(|e| e.to_string())?
                     },
-                    Message::Loaded,
+                    |result| Message::Loaded(Box::new(result)),
                 ),
                 Task::perform(chatgpt::status(), Message::ChatGptLoaded),
                 companion_load,
@@ -859,7 +865,7 @@ impl Island {
             }
             Message::Loaded(result) => {
                 self.loading = false;
-                match result {
+                match *result {
                     Ok(loaded) => {
                         self.config = loaded.config.clone();
                         self.draft_config = loaded.config;
@@ -924,6 +930,12 @@ impl Island {
                 }
                 platform::Event::Toggle => return self.update(Message::Toggle),
                 platform::Event::Ask => return self.update(Message::AskClipboard),
+                platform::Event::Dictate { prompt, pressed } => {
+                    return self.update(Message::Dictation(dictation::Action::Hotkey {
+                        prompt,
+                        pressed,
+                    }));
+                }
                 platform::Event::Settings => return self.update(Message::OpenWindow),
                 platform::Event::Quit => return self.update(Message::Quit),
                 platform::Event::Warning(error) => self.desktop_warning = error,
@@ -1684,6 +1696,7 @@ impl Island {
                 }
             }
             Message::Companion(action) => return self.companion_action(action),
+            Message::Dictation(action) => return self.dictation_action(action),
             Message::RefreshUsage => {
                 if self.usage_loading {
                     return Task::none();
@@ -1911,6 +1924,10 @@ impl Island {
         if let Some(controller) = &self.controller {
             controller.shortcut(self.config.shortcut.clone());
             controller.ask_shortcut(self.config.ask_shortcut.trim().to_owned());
+            controller.dictate_shortcuts(
+                self.config.dictation_shortcut.trim().to_owned(),
+                self.config.dictate_prompt_shortcut.trim().to_owned(),
+            );
         }
     }
 
@@ -3455,6 +3472,10 @@ mod tests {
     use bloop::onboarding::{Choice, Step};
     use bloop::update::{Release, Version};
 
+    fn loaded_msg(result: Result<storage::Loaded, String>) -> Message {
+        Message::Loaded(Box::new(result))
+    }
+
     fn ready() -> Island {
         let (mut app, _) = Island::new(Launch::Manual);
         app.window = Some(window::Id::unique());
@@ -4259,7 +4280,7 @@ mod tests {
     }
 
     fn loaded(config: Config) -> Message {
-        Message::Loaded(Ok(storage::Loaded {
+        loaded_msg(Ok(storage::Loaded {
             config,
             ..Default::default()
         }))
@@ -4269,7 +4290,7 @@ mod tests {
     fn damaged_history_notice_does_not_become_a_quit_warning() {
         let mut app = ready();
         let warning = "Could not open the newest saved conversation.";
-        let _ = app.update(Message::Loaded(Ok(storage::Loaded {
+        let _ = app.update(loaded_msg(Ok(storage::Loaded {
             warning: Some(warning.into()),
             ..Default::default()
         })));
@@ -4772,7 +4793,7 @@ mod tests {
             onboarded: true,
             ..Config::default()
         };
-        let _ = app.update(Message::Loaded(Ok(storage::Loaded {
+        let _ = app.update(loaded_msg(Ok(storage::Loaded {
             config,
             ..Default::default()
         })));
@@ -5207,6 +5228,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dictation_hold_and_toggle_flows() {
+        use dictation::{Action, Phase};
+        let mut app = ready();
+        let hotkey = |prompt, pressed| Message::Dictation(Action::Hotkey { prompt, pressed });
+        // Hold to talk: release while listening starts transcribing and pins a peek.
+        app.config.dictation_hold = true;
+        app.dictation.phase = Phase::Listening;
+        app.dictation.prompt = false;
+        let _ = app.update(hotkey(true, false));
+        assert_eq!(
+            app.dictation.phase,
+            Phase::Listening,
+            "the other shortcut's release is ignored"
+        );
+        let _ = app.update(hotkey(false, false));
+        assert_eq!(app.dictation.phase, Phase::Transcribing);
+        assert_eq!(app.presence.state(), State::Peek);
+        // Into the prompt: text lands in the input and the notch opens.
+        app.dictation.prompt = true;
+        app.input = "Hi".into();
+        let _ = app.update(Message::Dictation(Action::Transcribed(Ok("there".into()))));
+        assert_eq!(app.dictation.phase, Phase::Idle);
+        assert_eq!(app.input, "Hi there");
+        assert!(app.is_open());
+        // Toggle: a release does nothing, the next press finishes.
+        app.config.dictation_hold = false;
+        app.dictation.phase = Phase::Listening;
+        let _ = app.update(hotkey(true, false));
+        assert_eq!(app.dictation.phase, Phase::Listening);
+        let _ = app.update(hotkey(true, true));
+        assert_eq!(app.dictation.phase, Phase::Transcribing);
+        // A release that beat the microphone finishes as soon as it opens.
+        app.config.dictation_hold = true;
+        app.dictation.phase = Phase::Starting;
+        let _ = app.update(hotkey(true, false));
+        assert!(app.dictation.stop_requested);
+        let _ = app.update(Message::Dictation(Action::Started(Ok(()))));
+        assert_eq!(app.dictation.phase, Phase::Transcribing);
+        // Typing that couldn't happen falls back to the clipboard.
+        let _ = app.update(Message::Dictation(Action::Typed(
+            Err("You switched windows, so bloop didn't type it.".into()),
+            "words".into(),
+        )));
+        assert!(app.dictation.error.ends_with("Copied it instead."));
+    }
+
+    #[test]
+    fn dictation_settings_validate_and_render() {
+        use dictation::Action;
+        let mut app = ready();
+        let _ = app.update(Message::ShowPage(AppPage::Dictation));
+        let _ = app.dashboard_view();
+        let _ = app.update(Message::Dictation(Action::TypingShortcut(
+            "Ctrl+Alt+D".into(),
+        )));
+        let _ = app.update(Message::Dictation(Action::PromptShortcut(
+            "Ctrl+Alt+D".into(),
+        )));
+        let _ = app.update(Message::Dictation(Action::SaveShortcuts));
+        assert_eq!(app.dictation.error, "Use two different shortcuts.");
+        assert!(app.config.dictation_shortcut.is_empty());
+        let _ = app.update(Message::Dictation(Action::PromptShortcut(
+            "Ctrl+Alt+Shift+D".into(),
+        )));
+        let _ = app.update(Message::Dictation(Action::TypingShortcut(
+            "Ctrl+Alt+D".into(),
+        )));
+        let _ = app.update(Message::Dictation(Action::SaveShortcuts));
+        assert_eq!(app.config.dictation_shortcut, "Ctrl+Alt+D");
+        assert_eq!(app.config.dictate_prompt_shortcut, "Ctrl+Alt+Shift+D");
+        let _ = app.dashboard_view();
+    }
+
+    #[cfg(not(feature = "dictation"))]
+    #[test]
+    fn a_build_without_dictation_says_so() {
+        let mut app = ready();
+        let _ = app.update(Message::Dictation(dictation::Action::Hotkey {
+            prompt: false,
+            pressed: true,
+        }));
+        assert_eq!(app.dictation.phase, dictation::Phase::Idle);
+        assert_eq!(app.presence.state(), State::Peek);
+    }
+
     fn fake_usage() -> usage::Snapshot {
         usage::Snapshot {
             codex: Ok(Some(usage::CodexLimits {
@@ -5627,7 +5734,7 @@ mod tests {
     }
 
     fn loaded_onboarded() -> Message {
-        Message::Loaded(Ok(storage::Loaded {
+        loaded_msg(Ok(storage::Loaded {
             config: Config {
                 onboarded: true,
                 ..Config::default()

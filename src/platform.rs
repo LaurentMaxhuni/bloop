@@ -43,6 +43,13 @@ pub enum Event {
     Ready(Controller),
     Toggle,
     Ask,
+    /// A dictation shortcut went down (`pressed`) or up. `prompt` picks bloop's prompt as the
+    /// target instead of the app in front.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Dictate {
+        prompt: bool,
+        pressed: bool,
+    },
     Settings,
     Quit,
     Warning(String),
@@ -76,6 +83,8 @@ struct ThreadState {
 enum Command {
     Shortcut(String),
     AskShortcut(String),
+    /// Dictation shortcuts: type into the app in front, and into bloop's prompt.
+    Dictate(String, String),
 }
 
 impl Controller {
@@ -90,6 +99,14 @@ impl Controller {
             .send(linux::shortcuts::Command::AskShortcut(value));
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = value;
+    }
+
+    /// Dictation shortcuts (empty disables). Windows only for now.
+    pub fn dictate_shortcuts(&self, typing: String, prompt: String) {
+        #[cfg(windows)]
+        self.send(Command::Dictate(typing, prompt));
+        #[cfg(not(windows))]
+        let _ = (typing, prompt);
     }
 
     pub fn shortcut(&self, value: String) {
@@ -283,7 +300,9 @@ const WAKE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 42;
 
 #[cfg(any(windows, target_os = "linux"))]
 #[derive(Default)]
-pub(crate) struct Shortcuts([Option<global_hotkey::hotkey::HotKey>; 2]);
+/// Slots: 0 toggle, 1 ask about clipboard, 2 dictate into the app in front, 3 dictate into
+/// bloop's prompt. Only slot 0 is required.
+pub(crate) struct Shortcuts([Option<global_hotkey::hotkey::HotKey>; 4]);
 
 #[cfg(any(windows, target_os = "linux"))]
 impl Shortcuts {
@@ -297,13 +316,24 @@ impl Shortcuts {
         }
     }
 
+    /// Dictation shortcuts report both press and release (hold to talk).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn dictation_event(&self, id: u32, pressed: bool) -> Option<Event> {
+        (2..4)
+            .find(|&slot| self.0[slot].is_some_and(|key| key.id() == id))
+            .map(|slot| Event::Dictate {
+                prompt: slot == 3,
+                pressed,
+            })
+    }
+
     pub(crate) fn apply(
         &mut self,
         slot: usize,
         value: &str,
         mut register: impl FnMut(bool, global_hotkey::hotkey::HotKey) -> Result<(), String>,
     ) -> Result<(), String> {
-        let next = if slot == 1 && value.is_empty() {
+        let next = if slot > 0 && value.is_empty() {
             None
         } else {
             validate_shortcut(value)?;
@@ -316,8 +346,8 @@ impl Shortcuts {
         if next == self.0[slot] {
             return Ok(());
         }
-        if next.is_some() && next == self.0[1 - slot] {
-            return Err("This key combination is already used by the other bloop shortcut.".into());
+        if next.is_some() && (0..self.0.len()).any(|other| other != slot && self.0[other] == next) {
+            return Err("This key combination is already used by another bloop shortcut.".into());
         }
         if let Some(key) = next {
             register(true, key)?;
@@ -379,9 +409,16 @@ fn run(
     let shortcuts = std::sync::Arc::new(std::sync::Mutex::new(Shortcuts::default()));
     let hotkey_shortcuts = shortcuts.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        if event.state == HotKeyState::Pressed
-            && let Some(action) = hotkey_shortcuts.lock().unwrap().event(event.id)
-        {
+        let pressed = event.state == HotKeyState::Pressed;
+        let shortcuts = hotkey_shortcuts.lock().unwrap();
+        let action = if pressed {
+            shortcuts.event(event.id)
+        } else {
+            None
+        }
+        .or_else(|| shortcuts.dictation_event(event.id, pressed));
+        drop(shortcuts);
+        if let Some(action) = action {
             let _ = hotkey_sender.send(action);
         }
     }));
@@ -455,11 +492,15 @@ fn run(
             break;
         }
         if msg.message == WAKE {
-            for command in inbox.try_iter() {
-                let (slot, value, label) = match command {
-                    Command::Shortcut(value) => (0, value, "Global shortcut"),
-                    Command::AskShortcut(value) => (1, value, "Ask about clipboard shortcut"),
-                };
+            for command in inbox.try_iter().flat_map(|command| match command {
+                Command::Shortcut(value) => vec![(0, value, "Global shortcut")],
+                Command::AskShortcut(value) => vec![(1, value, "Ask about clipboard shortcut")],
+                Command::Dictate(typing, prompt) => vec![
+                    (2, typing, "Dictation shortcut"),
+                    (3, prompt, "Dictate-to-bloop shortcut"),
+                ],
+            }) {
+                let (slot, value, label) = command;
                 let result = shortcuts.lock().unwrap().apply(slot, &value, |add, key| {
                     if add {
                         manager.register(key)
@@ -1513,8 +1554,286 @@ pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// A microphone recording in progress (dictation). Audio arrives as 16 kHz mono f32,
+/// converted by Windows' audio engine. Dropping it stops the recording.
+pub struct Recorder {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Result<Vec<f32>, String>>>,
+}
+
+impl Recorder {
+    /// Opens the default microphone and starts recording on a worker thread.
+    pub fn start() -> Result<Recorder, String> {
+        #[cfg(windows)]
+        {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let flag = stop.clone();
+            let thread = std::thread::Builder::new()
+                .name("bloop-mic".into())
+                .spawn(move || capture(&flag, &ready_tx))
+                .map_err(|e| e.to_string())?;
+            match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(Recorder {
+                    stop,
+                    thread: Some(thread),
+                }),
+                Ok(Err(error)) => {
+                    let _ = thread.join();
+                    Err(error)
+                }
+                Err(_) => {
+                    stop.store(true, std::sync::atomic::Ordering::Release);
+                    Err("The microphone didn't start.".into())
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err("Dictation isn't supported on this platform yet.".into())
+        }
+    }
+
+    /// Stops and returns the audio (16 kHz mono).
+    pub fn finish(mut self) -> Result<Vec<f32>, String> {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.thread
+            .take()
+            .ok_or("Not recording.")?
+            .join()
+            .map_err(|_| "The microphone thread failed.".to_owned())?
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl std::fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recorder")
+    }
+}
+
+#[cfg(windows)]
+fn capture(
+    stop: &std::sync::atomic::AtomicBool,
+    ready: &std::sync::mpsc::Sender<Result<(), String>>,
+) -> Result<Vec<f32>, String> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        Media::Audio::{
+            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
+            IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole,
+        },
+        System::{
+            Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+            },
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
+    };
+    let rate = bloop::dictation::SAMPLE_RATE;
+    let max = bloop::dictation::MAX_SECONDS * rate as usize;
+    // SAFETY: initialises COM for this worker thread only; balanced by CoUninitialize below.
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let result = (|| -> Result<Vec<f32>, String> {
+        let fail = |what: &str, e: windows::core::Error| format!("{what}: {}", e.message());
+        // SAFETY: standard COM activation of the system device enumerator.
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                .map_err(|e| fail("No audio devices", e))?;
+        // SAFETY: enumerator is a live COM object; the returned device is owned by us.
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+            .map_err(|e| fail("No microphone found", e))?;
+        // SAFETY: activates an IAudioClient on the live device with default parameters.
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+            .map_err(|e| fail("Couldn't open the microphone", e))?;
+        let format = WAVEFORMATEX {
+            wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
+            nChannels: 1,
+            nSamplesPerSec: rate,
+            nAvgBytesPerSec: rate * 4,
+            nBlockAlign: 4,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        // SAFETY: `format` outlives the call; a 200 ms shared-mode buffer with event callback,
+        // the engine converting to our 16 kHz mono float format.
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                2_000_000,
+                0,
+                &format,
+                None,
+            )
+        }
+        .map_err(|e| fail("Couldn't start the microphone", e))?;
+        // SAFETY: an unnamed auto-reset event owned by this function and closed below.
+        let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
+        let run = (|| -> Result<Vec<f32>, String> {
+            // SAFETY: the event handle is valid until CloseHandle below.
+            unsafe { client.SetEventHandle(event) }.map_err(|e| e.to_string())?;
+            // SAFETY: the client was initialised for capture above.
+            let capture: IAudioCaptureClient =
+                unsafe { client.GetService() }.map_err(|e| e.to_string())?;
+            // SAFETY: initialised client; stopped below before it is released.
+            unsafe { client.Start() }.map_err(|e| fail("Couldn't start the microphone", e))?;
+            let _ = ready.send(Ok(()));
+            let mut audio = Vec::with_capacity(rate as usize * 10);
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                // SAFETY: valid event handle; waits at most 100 ms so `stop` is seen promptly.
+                let _ = unsafe { WaitForSingleObject(event, 100) };
+                loop {
+                    // SAFETY: the capture client is live while the stream runs.
+                    let packet =
+                        unsafe { capture.GetNextPacketSize() }.map_err(|e| e.to_string())?;
+                    if packet == 0 {
+                        break;
+                    }
+                    let mut data = std::ptr::null_mut();
+                    let mut frames = 0u32;
+                    let mut flags = 0u32;
+                    // SAFETY: out-pointers are valid locals; the buffer is released below.
+                    unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }
+                        .map_err(|e| e.to_string())?;
+                    let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                    if silent || data.is_null() {
+                        audio.extend(std::iter::repeat_n(0.0, frames as usize));
+                    } else {
+                        // SAFETY: the engine hands out `frames` mono f32 frames at `data`
+                        // until ReleaseBuffer; they are copied out before releasing.
+                        let samples = unsafe {
+                            std::slice::from_raw_parts(data.cast::<f32>(), frames as usize)
+                        };
+                        audio.extend_from_slice(samples);
+                    }
+                    // SAFETY: releases exactly the frames GetBuffer handed out.
+                    unsafe { capture.ReleaseBuffer(frames) }.map_err(|e| e.to_string())?;
+                }
+                if audio.len() >= max {
+                    audio.truncate(max);
+                    break;
+                }
+            }
+            // SAFETY: stops the stream started above.
+            let _ = unsafe { client.Stop() };
+            Ok(audio)
+        })();
+        // SAFETY: closes the event created above; nothing waits on it any more.
+        let _ = unsafe { CloseHandle(event) };
+        run
+    })();
+    if com.is_ok() {
+        // SAFETY: balances the successful CoInitializeEx above on the same thread.
+        unsafe { CoUninitialize() };
+    }
+    if let Err(error) = &result {
+        let _ = ready.send(Err(error.clone()));
+    }
+    result
+}
+
+/// The window in front, to type dictated text back into it later.
+pub fn foreground_window() -> isize {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        // SAFETY: takes no arguments; returns a handle value we only compare.
+        unsafe { GetForegroundWindow() }.0 as isize
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Types `text` into the window in front as Unicode key events (the clipboard is never
+/// touched). Refuses if a different window is now in front, and first waits for Ctrl,
+/// Alt, Shift and Windows to be let go so the text can't trigger shortcuts.
+pub fn type_text(text: &str, window: isize) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+            VK_SHIFT,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let held = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+                .iter()
+                // SAFETY: reads global key state; no pointers.
+                .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0);
+            if !held {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("Let go of Ctrl, Alt, Shift and Windows to type the text.".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if foreground_window() != window {
+            return Err("You switched windows, so bloop didn't type it.".into());
+        }
+        let key = |unit: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: if up {
+                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                    } else {
+                        KEYEVENTF_UNICODE
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs: Vec<INPUT> = text
+            .replace(['\r', '\n'], " ")
+            .encode_utf16()
+            .flat_map(|unit| [key(unit, false), key(unit, true)])
+            .collect();
+        // SAFETY: `inputs` is a valid slice of keyboard INPUTs; the size is the struct size.
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != inputs.len() {
+            return Err("Windows blocked typing into that window.".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (text, window);
+        Err("Typing dictated text isn't supported on this platform yet.".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Opens the default microphone for a second; only the sample count is checked.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens the microphone"]
+    fn microphone_records_16khz_mono() {
+        let recorder = super::Recorder::start().expect("microphone");
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let audio = recorder.finish().expect("audio");
+        println!("samples: {}", audio.len());
+        assert!((12_000..=20_000).contains(&audio.len()), "{}", audio.len());
+        assert!(audio.iter().all(|s| s.is_finite()));
+    }
+
     #[cfg(windows)]
     #[test]
     fn shortcuts_are_independent_and_keep_old_binding_on_failure() {
@@ -1531,7 +1850,7 @@ mod tests {
         };
         shortcuts.apply(0, "Ctrl+Alt+B", &mut change).unwrap();
         shortcuts.apply(1, "Ctrl+Alt+C", &mut change).unwrap();
-        let [Some(toggle), Some(ask)] = shortcuts.0 else {
+        let [Some(toggle), Some(ask), None, None] = shortcuts.0 else {
             panic!("both registered")
         };
         assert!(matches!(shortcuts.event(toggle.id()), Some(Event::Toggle)));
@@ -1544,7 +1863,20 @@ mod tests {
                 .apply(1, "Ctrl+Alt+D", |_, _| Err("occupied".into()))
                 .is_err()
         );
-        assert_eq!(shortcuts.0, [Some(toggle), Some(ask)]);
+        assert_eq!(shortcuts.0, [Some(toggle), Some(ask), None, None]);
+        // Dictation slots report press and release; they can't reuse another slot's keys.
+        shortcuts.apply(2, "Ctrl+Alt+D", &mut change).unwrap();
+        assert!(shortcuts.apply(3, "Ctrl+Alt+D", &mut change).is_err());
+        let dictate = shortcuts.0[2].unwrap();
+        assert!(matches!(
+            shortcuts.dictation_event(dictate.id(), false),
+            Some(Event::Dictate {
+                prompt: false,
+                pressed: false
+            })
+        ));
+        assert!(shortcuts.event(dictate.id()).is_none());
+        shortcuts.apply(2, "", &mut change).unwrap();
         shortcuts.apply(1, "", &mut change).unwrap();
         assert!(shortcuts.event(ask.id()).is_none());
         assert!(matches!(shortcuts.event(toggle.id()), Some(Event::Toggle)));

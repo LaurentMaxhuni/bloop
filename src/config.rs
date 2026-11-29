@@ -242,6 +242,15 @@ pub struct Config {
     pub hover_delay_ms: u16,
     /// Global shortcut that opens the notch with the clipboard's text attached; empty = off.
     pub ask_shortcut: String,
+    /// Dictation: hold (or tap) to speak and type into the app in front; empty = off.
+    pub dictation_shortcut: String,
+    /// Dictation into bloop's prompt instead; empty = off.
+    pub dictate_prompt_shortcut: String,
+    /// Hold the shortcut while speaking (true) or tap to start and tap to stop.
+    pub dictation_hold: bool,
+    pub dictation_model: crate::dictation::Model,
+    /// A whisper language code such as `en`, or `auto`.
+    pub dictation_language: String,
     /// Saved model profiles besides the main one (provider, endpoint and model above).
     pub profiles: Vec<Profile>,
     /// The profile new chats start on: 0 is the main one, else a saved profile's id.
@@ -348,6 +357,11 @@ struct ConfigFields {
     hover_delay_ms: u16,
     auto_update: bool,
     ask_shortcut: String,
+    dictation_shortcut: String,
+    dictate_prompt_shortcut: String,
+    dictation_hold: bool,
+    dictation_model: crate::dictation::Model,
+    dictation_language: String,
     profiles: Vec<Profile>,
     default_profile: u32,
     last_profile_id: u32,
@@ -375,6 +389,11 @@ impl Default for ConfigFields {
             auto_update: c.auto_update,
             hover_delay_ms: c.hover_delay_ms,
             ask_shortcut: c.ask_shortcut,
+            dictation_shortcut: c.dictation_shortcut,
+            dictate_prompt_shortcut: c.dictate_prompt_shortcut,
+            dictation_hold: c.dictation_hold,
+            dictation_model: c.dictation_model,
+            dictation_language: c.dictation_language,
             profiles: c.profiles,
             default_profile: c.default_profile,
             last_profile_id: c.last_profile_id,
@@ -412,6 +431,11 @@ impl From<StoredConfig> for Config {
                 .min_by_key(|&&ms| ms.abs_diff(f.hover_delay_ms))
                 .unwrap_or(&150),
             ask_shortcut: f.ask_shortcut,
+            dictation_shortcut: f.dictation_shortcut,
+            dictate_prompt_shortcut: f.dictate_prompt_shortcut,
+            dictation_hold: f.dictation_hold,
+            dictation_model: f.dictation_model,
+            dictation_language: f.dictation_language,
             // A hand-edited default that names no saved profile falls back to the main one.
             default_profile: if f.profiles.iter().any(|p| p.id == f.default_profile) {
                 f.default_profile
@@ -451,6 +475,11 @@ impl Default for Config {
             auto_update: true,
             hover_delay_ms: 150,
             ask_shortcut: "Ctrl+Alt+Shift+A".into(),
+            dictation_shortcut: String::new(),
+            dictate_prompt_shortcut: String::new(),
+            dictation_hold: true,
+            dictation_model: crate::dictation::Model::default(),
+            dictation_language: "auto".into(),
             profiles: Vec::new(),
             default_profile: 0,
             last_profile_id: 0,
@@ -550,6 +579,15 @@ impl Config {
         }
         if self.ask_shortcut.len() > 100 {
             return Err("The clipboard shortcut is too long.".into());
+        }
+        if self.dictation_shortcut.len() > 100 || self.dictate_prompt_shortcut.len() > 100 {
+            return Err("The dictation shortcut is too long.".into());
+        }
+        let language = self.dictation_language.as_str();
+        if language != "auto"
+            && !(language.len() == 2 && language.bytes().all(|b| b.is_ascii_lowercase()))
+        {
+            return Err("Use a two-letter language code such as en, or auto.".into());
         }
         if self.profiles.len() > MAX_PROFILES {
             return Err(format!("Keep at most {MAX_PROFILES} saved profiles."));

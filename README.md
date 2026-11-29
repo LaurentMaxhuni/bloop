@@ -104,7 +104,7 @@ Desktop notes:
   a body colour. **Surprise me** picks a random outfit. With reduced motion the text
   appears at once.
 - **App window.** Setup and settings live in a normal 900 × 620 window with Home, Today, Tasks, Notes,
-  Chats, Appearance, Model, Shortcut & startup, Usage and About pages. First launch walks you through setup; after that,
+  Chats, Appearance, Model, Shortcut & startup, Dictation, Usage and About pages. First launch walks you through setup; after that,
   the notch's settings icon or the tray's **Settings** bring it back. Closing it leaves bloop
   running; quit from the tray. The notch opens on the monitor you're working on when you use
   the shortcut. On **Shortcut & startup**, type a shortcut or click **Record** and press it
@@ -121,6 +121,14 @@ Desktop notes:
   **Tasks** adds to-dos with an optional time (`6pm`, `in 20m`, `tomorrow 9am`) and offers
   **Snooze 10m** on fired reminders. **Notes** adds, edits and deletes notes. All of it lives in
   bloop's SQLite file.
+- **Dictation.** On the **Dictation** page, pick a speech model and press **Download** (a
+  one-time 75–488 MB download from the whisper.cpp project on Hugging Face, checked against a
+  pinned SHA-256). Then hold **Ctrl+Alt+D** and speak: when you let go, the text is typed where
+  your cursor is, in any app. **Ctrl+Alt+Shift+D** puts it in bloop's prompt instead. Both
+  shortcuts can be changed or turned off, and **Hold the shortcut while speaking** can be
+  switched to tap-to-start, tap-to-stop. Speech is turned into text on this computer with
+  Whisper; nothing you say leaves it. If you switch windows before the text is ready, it goes
+  to the clipboard instead of being typed. Windows only for now; recordings stop at 2 minutes.
 - **Usage.** The **Usage** page in the app window shows your coding tools' limits without
   any network request. For **Codex** it shows the 5-hour and weekly limits (percent used and
   when each resets) from Codex's own session logs, as of its last reply. For **Claude Code**
@@ -183,6 +191,16 @@ Windows SDK.
 ```powershell
 cargo build --release
 .\target\release\bloop.exe
+```
+
+Dictation is the optional `dictation` feature (release builds turn it on). It compiles
+whisper.cpp, so it also needs CMake and LLVM (for libclang) on `PATH`, or `LIBCLANG_PATH` set:
+
+```powershell
+cargo build --release --features dictation
+# Real check: downloads the tiny model and transcribes a 16-bit PCM WAV.
+$env:BLOOP_DICTATION_WAV = 'C:\path\to\speech.wav'
+cargo test --release --features dictation --test dictation -- --ignored
 ```
 
 Checks to run before a change lands:

@@ -177,12 +177,13 @@ pub enum AppPage {
     Appearance,
     Model,
     Shortcut,
+    Dictation,
     Usage,
     About,
 }
 
 impl AppPage {
-    const ALL: [AppPage; 10] = [
+    const ALL: [AppPage; 11] = [
         AppPage::Home,
         AppPage::Today,
         AppPage::Tasks,
@@ -191,6 +192,7 @@ impl AppPage {
         AppPage::Appearance,
         AppPage::Model,
         AppPage::Shortcut,
+        AppPage::Dictation,
         AppPage::Usage,
         AppPage::About,
     ];
@@ -205,6 +207,7 @@ impl AppPage {
             AppPage::Appearance => "Appearance",
             AppPage::Model => "Model",
             AppPage::Shortcut => "Shortcut & startup",
+            AppPage::Dictation => "Dictation",
             AppPage::Usage => "Usage",
             AppPage::About => "About",
         }
@@ -221,6 +224,7 @@ impl AppPage {
             AppPage::Appearance => Icon::Palette,
             AppPage::Model => Icon::Cpu,
             AppPage::Shortcut => Icon::SlidersHorizontal,
+            AppPage::Dictation => Icon::PanelTop,
             AppPage::Usage => Icon::Plug,
             AppPage::About => Icon::Info,
         }
@@ -270,6 +274,7 @@ impl Island {
             AppPage::Appearance => self.appearance_page(),
             AppPage::Model => self.model_page(),
             AppPage::Shortcut => self.shortcut_page(),
+            AppPage::Dictation => self.dictation_page(),
             AppPage::Usage => self.usage_page(),
             AppPage::About => self.about_page(),
         };

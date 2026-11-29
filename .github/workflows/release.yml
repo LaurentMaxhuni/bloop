@@ -72,10 +72,14 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --all-targets --locked --features dictation -- -D warnings
           cargo test --locked
+          cargo test --locked --features dictation
 
+      # Dictation (whisper.cpp) needs CMake and libclang; both ship with the windows-latest
+      # image (LLVM in C:\Program Files\LLVM). GGML_NATIVE=OFF comes from .cargo/config.toml.
       - name: Build bloop.exe
-        run: cargo build --release --locked
+        run: cargo build --release --locked --features dictation
 
       - name: Upload bloop.exe for signing
         id: unsigned-exe

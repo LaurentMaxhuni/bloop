@@ -1088,3 +1088,23 @@ difference, indented code blocks streamed in chunks, also appears at baseline `1
   nothing; focus starts (peek) and stops; Today, Tasks and Notes render.
 - Not verified: the pages and peeks on screen; the reminder firing on wall-clock time after a real
   sleep/resume; Linux.
+
+
+## Dictation (2026-11-29)
+
+- Built whisper.cpp locally (MSVC 14.44, CMake from VS 2019 Build Tools with the NMake generator,
+  libclang 18 for bindgen; the crate's pre-generated bindings are Linux-only and fail on Windows).
+- `tests/dictation.rs` (opt-in, `--features dictation`): downloaded the tiny model through
+  `dictation::download` with SHA-256 verification, then transcribed a 4 s Windows TTS clip in
+  0.4 s (release): "Hello Blue. This is a dictation test for the notch." ("bloop" heard as "Blue").
+- `microphone_records_16khz_mono` (opt-in): one second from the real default microphone gave
+  15 809 samples, so the 16 kHz mono conversion works. The audio wasn't kept.
+- Unit and UI tests: resampling and mixing, text cleanup, pinned models; hold and toggle flows,
+  the other shortcut's release ignored, an early release honoured, the prompt target appends and
+  opens the notch, typing failure falls back to the clipboard, shortcut validation, page renders,
+  and a build without the feature says so; shortcut slots (dictation keys report release, no
+  duplicates across slots); pinned presence peeks.
+- clippy is clean with and without `--features dictation`.
+- Not verified: typing into another app (that would mean driving the desktop with simulated keys,
+  which AGENTS.md rules out); the full shortcut, mic, transcribe and type path on screen; CI's
+  Windows image building whisper.cpp; Linux (not supported yet).
