@@ -21,6 +21,8 @@ base64 = "0.23"
 form_urlencoded = "1"
 httparse = "1"
 ring = "0.17"
+# Local speech to text for dictation (optional: needs CMake and libclang to build).
+whisper-rs = { version = "=0.16.0", optional = true, features = ["tracing_backend"] }
 
 [target.'cfg(windows)'.dependencies]
 iced = { version = "0.14", default-features = false, features = ["tiny-skia"] }
@@ -43,6 +45,10 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "glob
 oo7 = { version = "0.7", default-features = false, features = ["tokio", "native_crypto"] }
 libc = "0.2"
 png = "0.18"
+
+[features]
+# Dictation with whisper.cpp. Release builds turn it on; see README "Build from source".
+dictation = ["dep:whisper-rs"]
 
 [profile.release]
 lto = "thin"

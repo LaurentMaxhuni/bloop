@@ -3,6 +3,7 @@ pub mod cli;
 pub mod companion;
 pub mod config;
 pub mod diagnose;
+pub mod dictation;
 pub mod export;
 pub mod launch;
 #[cfg(any(target_os = "linux", test))]

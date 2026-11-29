@@ -1,0 +1,4 @@
+# whisper.cpp (the `dictation` feature) must not be tuned to the build machine's CPU,
+# or release builds could crash on older processors. AVX2 stays the baseline.
+[env]
+GGML_NATIVE = "OFF"
