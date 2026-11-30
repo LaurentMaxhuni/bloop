@@ -4,6 +4,7 @@ mod companion;
 mod dashboard;
 mod dictation;
 mod jobs;
+mod media;
 mod onboarding;
 mod rich;
 
@@ -140,6 +141,10 @@ pub enum Message {
     Companion(companion::Action),
     /// Dictation shortcuts, recording, transcription and the Dictation page.
     Dictation(dictation::Action),
+    /// Open the app window on the Dictation page.
+    ShowDictationSetup,
+    /// Media keys and volume from the notch.
+    Media(platform::MediaControl),
     /// Re-read the coding tools' usage files (Usage page).
     RefreshUsage,
     UsageLoaded(Box<usage::Snapshot>),
@@ -390,6 +395,8 @@ pub struct Island {
     /// To-dos, reminders, notes, habits and focus.
     companion: companion::State,
     dictation: dictation::State,
+    /// What's playing and the volume, as Windows last reported.
+    now_playing: platform::NowPlaying,
     /// Reads the usage files; replaced in tests.
     usage_reader: fn() -> usage::Snapshot,
     /// Starts the downloaded installer; replaced in tests.
@@ -504,6 +511,7 @@ impl Island {
             usage_loading: false,
             companion: companion::State::default(),
             dictation: dictation::State::default(),
+            now_playing: platform::NowPlaying::default(),
             usage_reader: usage::read,
             installer_launcher: platform::launch_installer,
             release_page: None,
@@ -930,6 +938,7 @@ impl Island {
                 }
                 platform::Event::Toggle => return self.update(Message::Toggle),
                 platform::Event::Ask => return self.update(Message::AskClipboard),
+                platform::Event::Media(now) => self.now_playing = now,
                 platform::Event::Dictate { prompt, pressed } => {
                     return self.update(Message::Dictation(dictation::Action::Hotkey {
                         prompt,
@@ -1697,6 +1706,13 @@ impl Island {
             }
             Message::Companion(action) => return self.companion_action(action),
             Message::Dictation(action) => return self.dictation_action(action),
+            Message::Media(control) => return self.media_control(control),
+            Message::ShowDictationSetup => {
+                self.page = AppPage::Dictation;
+                let window = self.open_app_window();
+                self.page = AppPage::Dictation;
+                return window;
+            }
             Message::RefreshUsage => {
                 if self.usage_loading {
                     return Task::none();
@@ -2181,6 +2197,9 @@ impl Island {
         if state == State::Open && state_before != State::Open {
             // "Follow Windows" picks up a theme switch the next time the panel opens.
             self.system_light = platform::light_theme_system();
+            if let Some(controller) = &self.controller {
+                controller.media(platform::MediaControl::Refresh);
+            }
         }
         if shape != shape_before {
             if shape_before == Shape::Sliver {
@@ -2297,6 +2316,9 @@ impl Island {
             && self.desktop_warning.is_empty();
         match &self.update_state {
             UpdateState::Ready(version, _) if quiet => format!("Update {version} ready"),
+            _ if quiet && matches!(self.mood(), Mood::Idle | Mood::Perk) => self
+                .playing_line()
+                .unwrap_or_else(|| self.status_line().to_owned()),
             _ => self.status_line().to_owned(),
         }
     }
@@ -2728,8 +2750,13 @@ impl Island {
             .width(Length::Fill)
             .height(1)
             .style(style::separator(t));
-        column![header, separator, self.chat_view()]
-            .spacing(14)
+        let mut panel = column![header].spacing(14);
+        if let Some(media) = self.media_row() {
+            panel = panel.push(media);
+        }
+        panel
+            .push(separator)
+            .push(self.chat_view())
             .padding(Padding {
                 top: 10.0,
                 bottom: 18.0,
@@ -3027,6 +3054,16 @@ impl Island {
                 Message::AskClipboard,
             ));
         }
+        let (mic_word, mic_tip) = match self.dictation.phase {
+            dictation::Phase::Listening => ("Stop", "Finish dictating"),
+            _ => ("Dictate", "Dictate into the prompt"),
+        };
+        footer = footer.push(self.small_button(
+            Icon::Mic,
+            mic_word,
+            mic_tip,
+            Message::Dictation(dictation::Action::MicButton),
+        ));
         footer = footer.push(self.small_button(
             Icon::MessagesSquare,
             "All chats",
@@ -3183,6 +3220,17 @@ impl Island {
         tip: &'a str,
         message: Message,
     ) -> Element<'a, Message> {
+        self.small_button_maybe(icon, word, tip, Some(message))
+    }
+
+    /// `small_button`, disabled when `message` is `None`.
+    fn small_button_maybe<'a>(
+        &self,
+        icon: Icon,
+        word: &'a str,
+        tip: &'a str,
+        message: Option<Message>,
+    ) -> Element<'a, Message> {
         let t = self.tokens();
         let label = if self.icons_ready {
             text(icon.codepoint().to_string())
@@ -3194,7 +3242,7 @@ impl Island {
         let button = button(label.color(t.muted_foreground))
             .padding(if self.icons_ready { [3, 6] } else { [2, 8] })
             .style(style::btn(t, Variant::Ghost))
-            .on_press(message);
+            .on_press_maybe(message);
         self.tip(button, tip)
     }
 
@@ -5302,6 +5350,21 @@ mod tests {
         let _ = app.dashboard_view();
     }
 
+    #[cfg(feature = "dictation")]
+    #[test]
+    fn mic_button_without_a_model_opens_the_dictation_page() {
+        let mut app = ready();
+        app.db_path = Some(
+            std::env::temp_dir()
+                .join("bloop-no-model")
+                .join("bloop.sqlite3"),
+        );
+        let _ = app.update(Message::Dictation(dictation::Action::MicButton));
+        assert_eq!(app.page, AppPage::Dictation);
+        assert_eq!(app.dictation.phase, dictation::Phase::Idle);
+        assert!(!app.dictation.notice.is_empty());
+    }
+
     #[cfg(not(feature = "dictation"))]
     #[test]
     fn a_build_without_dictation_says_so() {
@@ -5312,6 +5375,35 @@ mod tests {
         }));
         assert_eq!(app.dictation.phase, dictation::Phase::Idle);
         assert_eq!(app.presence.state(), State::Peek);
+    }
+
+    #[test]
+    fn media_row_pill_and_controls() {
+        let mut app = ready();
+        assert!(app.media_row().is_none(), "nothing reported, nothing shown");
+        let _ = app.update(Message::Platform(platform::Event::Media(
+            platform::NowPlaying {
+                track: Some(platform::Track {
+                    title: "Song".into(),
+                    artist: "Band".into(),
+                    playing: true,
+                    can_previous: true,
+                    can_next: true,
+                    can_toggle: true,
+                }),
+                volume: Some((0.5, false)),
+            },
+        )));
+        assert!(app.media_row().is_some());
+        assert_eq!(app.pill_status(), "♪ Song · Band");
+        let _ = app.update(Message::Media(platform::MediaControl::SetVolume(0.2)));
+        let _ = app.update(Message::Media(platform::MediaControl::ToggleMute));
+        assert_eq!(app.now_playing.volume, Some((0.2, true)));
+        let _ = app.update(Message::OpenClick);
+        let _ = app.view(app.window.unwrap());
+        // A paused track doesn't take over the pill.
+        app.now_playing.track.as_mut().unwrap().playing = false;
+        assert_ne!(app.pill_status(), "♪ Song · Band");
     }
 
     fn fake_usage() -> usage::Snapshot {

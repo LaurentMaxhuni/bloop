@@ -56,7 +56,12 @@ pub enum Phase {
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    Hotkey { prompt: bool, pressed: bool },
+    Hotkey {
+        prompt: bool,
+        pressed: bool,
+    },
+    /// The notch's mic button: starts or finishes dictating into the prompt.
+    MicButton,
     Started(Result<(), String>),
     Transcribed(Result<String, String>),
     Typed(Result<(), String>, String),
@@ -110,6 +115,17 @@ impl Island {
 
     pub(super) fn dictation_action(&mut self, action: Action) -> Task<Message> {
         match action {
+            Action::MicButton => {
+                return match self.dictation.phase {
+                    Phase::Idle => self.start_dictation(true),
+                    Phase::Listening => self.finish_dictation(),
+                    Phase::Starting => {
+                        self.dictation.stop_requested = true;
+                        Task::none()
+                    }
+                    Phase::Transcribing => Task::none(),
+                };
+            }
             Action::Hotkey { prompt, pressed } => {
                 let hold = self.config.dictation_hold;
                 let d = &mut self.dictation;
@@ -291,9 +307,10 @@ impl Island {
             return self.present(Event::Peek("This build of bloop can't dictate.".into()));
         }
         if !self.model_ready() {
-            return self.present(Event::Peek(
-                "Set up dictation in Settings → Dictation first".into(),
-            ));
+            // First use: open the page with the Download button.
+            self.dictation.notice =
+                "Download a speech model to start dictating. It turns on the shortcuts too.".into();
+            return self.update(Message::ShowDictationSetup);
         }
         let d = &mut self.dictation;
         d.phase = Phase::Starting;

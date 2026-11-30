@@ -224,7 +224,7 @@ impl AppPage {
             AppPage::Appearance => Icon::Palette,
             AppPage::Model => Icon::Cpu,
             AppPage::Shortcut => Icon::SlidersHorizontal,
-            AppPage::Dictation => Icon::PanelTop,
+            AppPage::Dictation => Icon::Mic,
             AppPage::Usage => Icon::Plug,
             AppPage::About => Icon::Info,
         }

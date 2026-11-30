@@ -50,6 +50,9 @@ pub enum Event {
         prompt: bool,
         pressed: bool,
     },
+    /// What's playing and the volume changed (Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Media(NowPlaying),
     Settings,
     Quit,
     Warning(String),
@@ -68,6 +71,8 @@ pub struct Controller {
     sender: std::sync::mpsc::Sender<Command>,
     #[cfg(windows)]
     thread_id: u32,
+    #[cfg(windows)]
+    media: Option<std::sync::mpsc::Sender<MediaSignal>>,
     #[cfg(target_os = "linux")]
     linux: tokio::sync::mpsc::UnboundedSender<linux::shortcuts::Command>,
 }
@@ -107,6 +112,16 @@ impl Controller {
         self.send(Command::Dictate(typing, prompt));
         #[cfg(not(windows))]
         let _ = (typing, prompt);
+    }
+
+    /// Media keys and volume for the notch's now-playing row. Windows only for now.
+    pub fn media(&self, control: MediaControl) {
+        #[cfg(windows)]
+        if let Some(media) = &self.media {
+            let _ = media.send(MediaSignal::Control(control));
+        }
+        #[cfg(not(windows))]
+        let _ = control;
     }
 
     pub fn shortcut(&self, value: String) {
@@ -400,6 +415,7 @@ fn run(
     let controller = Controller {
         sender: commands,
         thread_id,
+        media: spawn_media(sender.clone()),
     };
     sender
         .send(Event::Ready(controller))
@@ -1554,6 +1570,216 @@ pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// What's playing in the app Windows treats as the current media session (Spotify, a browser
+/// tab, …), plus the speakers' volume.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NowPlaying {
+    /// Nothing when no app has a media session.
+    pub track: Option<Track>,
+    /// Master volume 0.0–1.0 and mute, when there are speakers.
+    pub volume: Option<(f32, bool)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Track {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub can_previous: bool,
+    pub can_next: bool,
+    pub can_toggle: bool,
+}
+
+/// A media control from the UI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum MediaControl {
+    /// Re-read everything (the panel opened).
+    Refresh,
+    TogglePlay,
+    Next,
+    Previous,
+    SetVolume(f32),
+    ToggleMute,
+}
+
+#[cfg(windows)]
+enum MediaSignal {
+    /// A session event fired; re-read.
+    Changed,
+    Control(MediaControl),
+}
+
+/// Runs the media thread: subscribes to Windows' media sessions and reports changes as
+/// `Event::Media`. Event-driven: it sleeps on a channel until Windows or the UI signals.
+#[cfg(windows)]
+fn spawn_media(
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+) -> Option<std::sync::mpsc::Sender<MediaSignal>> {
+    let (tx, rx) = std::sync::mpsc::channel::<MediaSignal>();
+    let signal = tx.clone();
+    std::thread::Builder::new()
+        .name("bloop-media".into())
+        .spawn(move || {
+            if let Err(error) = media_loop(&events, &signal, &rx) {
+                tracing::warn!("media controls unavailable: {error}");
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+#[cfg(windows)]
+fn media_loop(
+    events: &tokio::sync::mpsc::UnboundedSender<Event>,
+    signal: &std::sync::mpsc::Sender<MediaSignal>,
+    inbox: &std::sync::mpsc::Receiver<MediaSignal>,
+) -> windows::core::Result<()> {
+    use windows::{
+        Foundation::TypedEventHandler,
+        Media::Control::{
+            GlobalSystemMediaTransportControlsSession as Session,
+            GlobalSystemMediaTransportControlsSessionManager as Manager,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+        },
+        Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
+    };
+    // SAFETY: initialises COM (multithreaded) for this thread, which lives for the app.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+    let manager = Manager::RequestAsync()?.join()?;
+    /// An event handler that only wakes this thread to re-read.
+    fn changed<S: windows::core::RuntimeType + 'static, A: windows::core::RuntimeType + 'static>(
+        tx: std::sync::mpsc::Sender<MediaSignal>,
+    ) -> TypedEventHandler<S, A> {
+        TypedEventHandler::new(move |_, _| {
+            let _ = tx.send(MediaSignal::Changed);
+            Ok(())
+        })
+    }
+    manager.CurrentSessionChanged(&changed(signal.clone()))?;
+    // The session whose events we hold, with its subscription tokens.
+    let mut watched: Option<(Session, i64, i64)> = None;
+    let mut last: Option<NowPlaying> = None;
+    let mut next = Some(MediaSignal::Changed);
+    loop {
+        let message = match next.take() {
+            Some(message) => message,
+            None => match inbox.recv() {
+                Ok(message) => message,
+                Err(_) => return Ok(()),
+            },
+        };
+        let session = manager.GetCurrentSession().ok();
+        if let MediaSignal::Control(control) = message {
+            let result = match (control, &session) {
+                (MediaControl::TogglePlay, Some(s)) => {
+                    s.TryTogglePlayPauseAsync()?.join().map(drop)
+                }
+                (MediaControl::Next, Some(s)) => s.TrySkipNextAsync()?.join().map(drop),
+                (MediaControl::Previous, Some(s)) => s.TrySkipPreviousAsync()?.join().map(drop),
+                (MediaControl::SetVolume(level), _) => {
+                    set_volume(Some(level), None);
+                    Ok(())
+                }
+                (MediaControl::ToggleMute, _) => {
+                    if let Some((_, muted)) = read_volume() {
+                        set_volume(None, Some(!muted));
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                tracing::debug!("media control failed: {error}");
+            }
+        }
+        // Follow the current session's own events.
+        let same = match (&watched, &session) {
+            (Some((w, _, _)), Some(s)) => w == s,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            if let Some((old, a, b)) = watched.take() {
+                let _ = old.RemovePlaybackInfoChanged(a);
+                let _ = old.RemoveMediaPropertiesChanged(b);
+            }
+            if let Some(s) = &session {
+                let a = s.PlaybackInfoChanged(&changed(signal.clone()))?;
+                let b = s.MediaPropertiesChanged(&changed(signal.clone()))?;
+                watched = Some((s.clone(), a, b));
+            }
+        }
+        let track = session.as_ref().and_then(|s| {
+            let info = s.GetPlaybackInfo().ok()?;
+            let controls = info.Controls().ok()?;
+            let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+            Some(Track {
+                title: props.Title().map(|t| t.to_string()).unwrap_or_default(),
+                artist: props.Artist().map(|t| t.to_string()).unwrap_or_default(),
+                playing: info.PlaybackStatus().ok() == Some(Status::Playing),
+                can_previous: controls.IsPreviousEnabled().unwrap_or(false),
+                can_next: controls.IsNextEnabled().unwrap_or(false),
+                can_toggle: controls.IsPlayPauseToggleEnabled().unwrap_or(false),
+            })
+        });
+        let now = NowPlaying {
+            track: track.filter(|t| !t.title.is_empty()),
+            volume: read_volume(),
+        };
+        if last.as_ref() != Some(&now) {
+            last = Some(now.clone());
+            if events.send(Event::Media(now)).is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn endpoint_volume() -> Option<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume> {
+    use windows::Win32::{
+        Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
+        System::Com::{CLSCTX_ALL, CoCreateInstance},
+    };
+    // SAFETY: standard COM activation; called on the media thread, which initialised COM.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+    // SAFETY: live enumerator; the device and its volume interface are owned here.
+    unsafe {
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        device.Activate(CLSCTX_ALL, None).ok()
+    }
+}
+
+#[cfg(windows)]
+fn read_volume() -> Option<(f32, bool)> {
+    let volume = endpoint_volume()?;
+    // SAFETY: plain getters on a live COM interface.
+    unsafe {
+        Some((
+            volume.GetMasterVolumeLevelScalar().ok()?,
+            volume.GetMute().ok()?.as_bool(),
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn set_volume(level: Option<f32>, mute: Option<bool>) {
+    let Some(volume) = endpoint_volume() else {
+        return;
+    };
+    // SAFETY: setters on a live COM interface; a null event-context GUID is allowed.
+    unsafe {
+        if let Some(level) = level {
+            let _ = volume.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
+        }
+        if let Some(mute) = mute {
+            let _ = volume.SetMute(mute, std::ptr::null());
+        }
+    }
+}
+
 /// A microphone recording in progress (dictation). Audio arrives as 16 kHz mono f32,
 /// converted by Windows' audio engine. Dropping it stops the recording.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1822,6 +2048,38 @@ pub fn type_text(text: &str, window: isize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// Starts the real media thread and waits for its first report.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads this PC's media session and volume"]
+    fn media_thread_reports_volume_and_session() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let control = super::spawn_media(tx).expect("media thread");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let first = loop {
+            match rx.try_recv() {
+                Ok(super::Event::Media(now)) => break now,
+                Ok(_) => {}
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => panic!("no media report"),
+            }
+        };
+        println!(
+            "track: {:?}",
+            first.track.as_ref().map(|t| (t.playing, t.can_next))
+        );
+        println!("volume: {:?}", first.volume);
+        assert!(first.volume.is_some(), "speakers should report a volume");
+        // A refresh with nothing changed sends nothing new.
+        control
+            .send(super::MediaSignal::Control(super::MediaControl::Refresh))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(rx.try_recv().is_err());
+    }
+
     /// Opens the default microphone for a second; only the sample count is checked.
     #[cfg(windows)]
     #[test]

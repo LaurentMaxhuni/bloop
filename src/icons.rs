@@ -36,11 +36,18 @@ pub enum Icon {
     ClipboardPaste,
     RotateCcw,
     FolderOpen,
+    Mic,
+    Play,
+    Pause,
+    SkipBack,
+    SkipForward,
+    Volume,
+    VolumeX,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 27] = [
+    pub const ALL: [Icon; 34] = [
         Icon::Sun,
         Icon::Moon,
         Icon::SlidersHorizontal,
@@ -68,6 +75,13 @@ impl Icon {
         Icon::ClipboardPaste,
         Icon::RotateCcw,
         Icon::FolderOpen,
+        Icon::Mic,
+        Icon::Play,
+        Icon::Pause,
+        Icon::SkipBack,
+        Icon::SkipForward,
+        Icon::Volume,
+        Icon::VolumeX,
     ];
 
     pub fn codepoint(self) -> char {
@@ -99,6 +113,13 @@ impl Icon {
             Icon::ClipboardPaste => '\u{e3e8}',
             Icon::RotateCcw => '\u{e148}',
             Icon::FolderOpen => '\u{e247}',
+            Icon::Mic => '\u{e118}',
+            Icon::Play => '\u{e13c}',
+            Icon::Pause => '\u{e12e}',
+            Icon::SkipBack => '\u{e15f}',
+            Icon::SkipForward => '\u{e160}',
+            Icon::Volume => '\u{e1ab}',
+            Icon::VolumeX => '\u{e1ac}',
         }
     }
 }

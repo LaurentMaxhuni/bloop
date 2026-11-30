@@ -1123,3 +1123,15 @@ difference, indented code blocks streamed in chunks, also appears at baseline `1
   `gain_focus`), so the "Listening…" pill doesn't steal the window dictation types into.
 - Not checked: Linux clippy (cross-checking from Windows needs a Linux C compiler for
   `aws-lc-sys`); `Recorder` now carries `allow(dead_code)` off Windows for that job.
+
+
+## Media controls and the mic button (2026-11-30)
+
+- `media_thread_reports_volume_and_session` (opt-in): on the dev machine the real media thread
+  found a paused session with Next enabled and the speakers at 100 %, unmuted; a refresh with
+  nothing changed sent no new report.
+- UI tests: the media row appears only when Windows reports something, the pill shows a playing
+  track (not a paused one), and volume and mute update at once. With the `dictation` feature,
+  the mic button with no model opens the Dictation page.
+- Icon font: all 34 glyphs are present (the `icons` tests) at 12.9 KB.
+- Not verified on screen; media and volume are Windows only.

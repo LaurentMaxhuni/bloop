@@ -495,3 +495,21 @@ plus a simulated Win+H). The user chose bundled local Whisper.
   output, so the "no tools for the model" rule is unaffected.
 - **Feedback.** A new presence event, `Pin`, keeps "Listening…" or "Transcribing…" in the pill
   until it's released.
+
+
+## Media and volume in the notch (2026-11-30)
+
+`platform.rs` runs one `bloop-media` thread (COM multithreaded) that holds Windows'
+`GlobalSystemMediaTransportControlsSessionManager`. Session events (`CurrentSessionChanged`, and
+the current session's `PlaybackInfoChanged` and `MediaPropertiesChanged`) only send the thread a
+wake-up; the thread re-reads title, artist, play state and enabled buttons, re-subscribes when
+the current session changes, and sends `Event::Media` only when something differs. UI controls
+(play/pause, next, previous, volume, mute) go through the same channel, so all WinRT and COM
+calls stay on that thread, and the WinRT calls block with `IAsyncOperation::join` there. The
+master volume uses `IAudioEndpointVolume`. It is re-read when the panel opens and after each
+change; there's no volume-change callback, which would need the COM `implement` machinery.
+Album art is left out because it would need iced's `image` feature. The icon font gained mic,
+play, pause, skip, volume and ear glyphs, re-cut from lucide-static 1.61.0 with fonttools.
+
+The notch also gained a mic button (dictate into the prompt). Dictation's first use opens the
+Dictation page to download a model, rather than registering global shortcuts by default.

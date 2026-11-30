@@ -121,7 +121,12 @@ Desktop notes:
   **Tasks** adds to-dos with an optional time (`6pm`, `in 20m`, `tomorrow 9am`) and offers
   **Snooze 10m** on fired reminders. **Notes** adds, edits and deletes notes. All of it lives in
   bloop's SQLite file.
-- **Dictation.** On the **Dictation** page, pick a speech model and press **Download** (a
+- **Music and volume.** When an app is playing media (Spotify, a browser tab, anything that
+  shows in Windows' media overlay), the open notch shows the track with previous, play/pause
+  and next, plus a mute button and volume slider for your speakers. While something plays,
+  hovering the notch shows the track in the pill. Windows only.
+- **Dictation.** The mic button under the prompt dictates into it; the first time, it opens
+  the Dictation page to download a speech model. On the **Dictation** page, pick a speech model and press **Download** (a
   one-time 75–488 MB download from the whisper.cpp project on Hugging Face, checked against a
   pinned SHA-256). Then hold **Ctrl+Alt+D** and speak: when you let go, the text is typed where
   your cursor is, in any app. **Ctrl+Alt+Shift+D** puts it in bloop's prompt instead. Both
