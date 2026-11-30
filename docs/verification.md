@@ -1153,3 +1153,15 @@ difference, indented code blocks streamed in chunks, also appears at baseline `1
   switching it on without a model explains what to do.
 - Not verified: real speech from the user's microphone (only TTS clips), noisy rooms, false-wake
   rates over long periods, the pause behaviour on screen, Linux (not supported).
+
+### Review follow-up (2026-11-30)
+
+- A wake request now appends to a draft instead of replacing it, and leaves edit mode (UI test
+  with a draft).
+- Spoken and spaced times: "remind me at 6:30 p.m. to call Sam.", "at 6 pm", "at 7.15am" and
+  "at 630 pm" give the right time and text; "1830" without am/pm isn't a time (unit tests). A
+  seventh TTS clip, "Hey bloop, remind me at six thirty p.m. to call Sam.", came out of tiny as
+  "remind me at 630 pm to call Sam." and woke.
+- `BLOOP_WAKE_MODEL=base`: 157 MB, 1.5 s per burst, and the first positive clip lost its wake
+  phrase, which is why the wake pass is pinned to Fast (tiny: 87 MB, about 0.7 s, 7/7 clips).
+- `NowPlaying` and `Track` carry `allow(dead_code)` off Windows; Linux still unchecked locally.

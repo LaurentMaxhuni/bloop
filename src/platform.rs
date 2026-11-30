@@ -1573,6 +1573,7 @@ pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
 /// What's playing in the app Windows treats as the current media session (Spotify, a browser
 /// tab, …), plus the speakers' volume.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct NowPlaying {
     /// Nothing when no app has a media session.
     pub track: Option<Track>,
@@ -1581,6 +1582,7 @@ pub struct NowPlaying {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Track {
     pub title: String,
     pub artist: String,

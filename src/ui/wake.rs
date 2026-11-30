@@ -1,6 +1,6 @@
 //! "Hey bloop": an opt-in, always-listening wake phrase. The platform `Listener` cuts the
 //! microphone into speech bursts with a cheap voice detector; only bursts of up to 4 s reach
-//! the smallest installed Whisper model, primed with "Hey bloop." to spell the name right.
+//! the Fast (tiny) Whisper model, primed with "Hey bloop." to spell the name right.
 //!
 //! What follows the wake phrase never goes to a model by itself (a false wake would send
 //! room talk to the cloud): quick commands ("remind me…", "todo…") run locally, anything
@@ -44,9 +44,12 @@ pub struct State {
 }
 
 impl Island {
-    fn wake_model(&self) -> Option<std::path::PathBuf> {
+    /// The wake pass always uses Fast (tiny): larger models primed with "Hey bloop." tend to
+    /// leave the wake phrase out of what they write, so they'd never wake.
+    pub(super) fn wake_model(&self) -> Option<std::path::PathBuf> {
         let dir = self.db_path.as_ref()?.parent()?;
-        dictation::smallest_installed(dir).map(|model| dictation::model_path(dir, model))
+        dictation::is_installed(dir, dictation::Model::Tiny)
+            .then(|| dictation::model_path(dir, dictation::Model::Tiny))
     }
 
     /// Fullscreen or locked, dictating, or music playing: the microphone closes.
@@ -121,9 +124,9 @@ impl Island {
             Action::Toggle(on) => {
                 let save = self.apply_live(move |c| c.wake_word = on);
                 if on && self.wake_model().is_none() {
-                    self.dictation.notice =
-                        "Download a speech model first; \"Hey bloop\" starts when it's ready."
-                            .into();
+                    self.dictation.notice = "\"Hey bloop\" needs the Fast model (75 MB); \
+                                             it starts when the download finishes."
+                        .into();
                 }
                 let sync = self.sync_wake();
                 return Task::batch([save, sync]);
@@ -142,8 +145,13 @@ impl Island {
                     let run = self.run_command(command);
                     return Task::batch([unpin, run]);
                 }
-                // Never sent by itself: the user reads it and presses Enter.
-                self.input = text;
+                // Never sent by itself: the user reads it and presses Enter. Added after any
+                // draft rather than replacing it, and never into an edit of the last message.
+                self.editing = false;
+                if !self.input.is_empty() && !self.input.ends_with(' ') {
+                    self.input.push(' ');
+                }
+                self.input.push_str(&text);
                 self.status = "Heard you. Press Enter to send.".into();
                 let open = if self.is_open() {
                     Task::none()

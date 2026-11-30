@@ -65,7 +65,8 @@ pub enum Action {
     Started(Result<(), String>),
     Transcribed(Result<String, String>),
     Typed(Result<(), String>, String),
-    Download,
+    /// Download a model (the chosen one, or Fast for "Hey bloop").
+    Download(Model),
     Progress(f32),
     Downloaded(Result<(), String>),
     SetModel(Model),
@@ -207,7 +208,7 @@ impl Island {
                 let peek = self.present(Event::Peek(said));
                 return Task::batch([iced::clipboard::write(text), peek]);
             }
-            Action::Download => {
+            Action::Download(model) => {
                 let Some(dir) = self.data_dir() else {
                     self.dictation.error = "Storage is unavailable.".into();
                     return Task::none();
@@ -217,7 +218,6 @@ impl Island {
                 }
                 self.dictation.download = Some(0.0);
                 self.dictation.error.clear();
-                let model = self.config.dictation_model;
                 let stream = iced::stream::channel(
                     8,
                     move |mut output: iced::futures::channel::mpsc::Sender<Action>| async move {
@@ -382,7 +382,7 @@ impl Island {
                     "Download",
                     "Download the speech model",
                     Variant::Primary,
-                    Some(Message::Dictation(Action::Download)),
+                    Some(Message::Dictation(Action::Download(model))),
                 ),
                 note(format!(
                     "One-time download from the whisper.cpp project on Hugging Face, \
@@ -469,6 +469,15 @@ impl Island {
             ]
             .spacing(6),
         ));
+        if self.config.wake_word && self.wake_model().is_none() && d.download.is_none() {
+            page = page.push(
+                self.button(
+                    "Download the Fast model for \"Hey bloop\"",
+                    Variant::Outline,
+                )
+                .on_press(Message::Dictation(Action::Download(Model::Tiny))),
+            );
+        }
         if !self.wake.error.is_empty() {
             page = page.push(text(&self.wake.error).size(13).color(t.destructive));
         }

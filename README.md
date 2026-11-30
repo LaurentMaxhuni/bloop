@@ -134,8 +134,8 @@ Desktop notes:
   switched to tap-to-start, tap-to-stop. Speech is turned into text on this computer with
   Whisper; nothing you say leaves it. If you switch windows before the text is ready, it goes
   to the clipboard instead of being typed. Windows only for now; recordings stop at 2 minutes.
-- **"Hey bloop".** Off by default; switch it on at **Dictation → Hey bloop** (it needs a
-  speech model). Then say "Hey bloop, remind me at 6 to call Sam" or "Hey bloop", pause, and
+- **"Hey bloop".** Off by default; switch it on at **Dictation → Hey bloop** (it uses the
+  Fast model, a one-time 75 MB download offered right there). Then say "Hey bloop, remind me at 6 to call Sam" or "Hey bloop", pause, and
   your request. Reminders, to-dos, notes and focus run right away; anything else lands in the
   prompt and waits for you to press Enter, so a misheard wake never sends room talk to a model.
   It listens on this computer only. Windows shows the microphone in use while it's on, and it

@@ -5437,8 +5437,9 @@ mod tests {
         assert!(app.status.starts_with("Reminder set for"), "{}", app.status);
         assert!(app.request.is_none());
         // Anything else waits in the prompt.
+        app.input = "my draft".into();
         let _ = app.update(wake(WakeEvent::Request("what's a monad".into())));
-        assert_eq!(app.input, "what's a monad");
+        assert_eq!(app.input, "my draft what's a monad", "a draft is kept");
         assert!(app.is_open());
         assert!(
             app.request.is_none(),
@@ -5458,7 +5459,11 @@ mod tests {
         );
         let _ = app.update(Message::Wake(wake::Action::Toggle(true)));
         assert!(app.config.wake_word);
-        assert!(app.dictation.notice.contains("Download"));
+        assert!(
+            app.dictation.notice.contains("Fast model"),
+            "{}",
+            app.dictation.notice
+        );
         let _ = app.update(Message::ShowPage(AppPage::Dictation));
         let _ = app.dashboard_view();
     }

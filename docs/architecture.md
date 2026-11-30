@@ -524,7 +524,7 @@ idle"; the costs are measured and shown on the README.
   callback, feeds `dictation::Vad`, an energy detector with an adaptive noise floor, 90 ms to
   start, 300 ms pre-roll and 700 ms hangover. Speech bursts go to a channel. While paused, the
   thread parks with the microphone closed (the Windows indicator goes out); the UI unparks it.
-- **Wake thread** (`ui/wake.rs`): keeps the smallest installed model loaded, ignores bursts over
+- **Wake thread** (`ui/wake.rs`): keeps the Fast (tiny) model loaded, ignores bursts over
   4 s, and transcribes the rest on 2 threads with the initial prompt "Hey bloop." (without it,
   the tiny model hears "Hey Blue"). `dictation::wake_match` accepts a greeting (hey, hi, okay…)
   plus a short word starting with "bl", optionally after one filler word. A bare wake waits
@@ -538,3 +538,10 @@ idle"; the costs are measured and shown on the README.
 - Considered: openWakeWord or Porcupine (a new ONNX runtime or a proprietary key), and keeping
   Whisper running on everything (CPU). The VAD gate plus tiny Whisper reuses what dictation
   already ships.
+- **Why only Fast for the wake pass.** Measured: Balanced (base), primed with "Hey bloop.",
+  wrote "Remind me at 6 to call Sam." for a clip that began "Hey bloop", leaving out the primed
+  phrase, so it never woke. It also took 1.5 s per burst and 157 MB. Tiny kept the phrase on
+  every clip, so the wake pass is pinned to it and the switch offers its download.
+- Spoken times: tiny writes "6:30 p.m." as "630 pm". `parse_clock` accepts 3–4 digit times only
+  when am/pm follows. `merge_meridiem` joins a separate am/pm word onto the clock, and
+  `wake_match` returns the request as heard instead of rebuilding it from words.

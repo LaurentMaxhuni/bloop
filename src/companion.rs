@@ -179,9 +179,8 @@ fn parse_reminder(original: &str, now: i64, offset: i64) -> Option<Command> {
     if !original.is_empty() && !original.starts_with(char::is_whitespace) {
         return None;
     }
-    let owords: Vec<&str> = original.split_whitespace().collect();
-    // Lowercased word by word, so both lists line up whatever lowercasing does to lengths.
-    let lowered: Vec<String> = owords.iter().map(|w| w.to_lowercase()).collect();
+    let (owords, lowered) = merge_meridiem(original.split_whitespace().collect());
+    let owords: Vec<&str> = owords.iter().map(String::as_str).collect();
     let words: Vec<&str> = lowered.iter().map(String::as_str).collect();
     // Find where the time phrase starts and ends.
     let mut best: Option<(usize, usize, i64)> = None;
@@ -213,10 +212,38 @@ fn parse_reminder(original: &str, now: i64, offset: i64) -> Option<Command> {
     })
 }
 
+/// Words in their original case and lowercased (word by word, so the two lists line up
+/// whatever lowercasing does to lengths), with a separate `am`/`pm`/`a.m.`/`p.m.` joined onto
+/// the clock before it: speech-to-text writes "6:30 p.m.", people type "6 pm".
+fn merge_meridiem(words: Vec<&str>) -> (Vec<String>, Vec<String>) {
+    let mut original: Vec<String> = Vec::with_capacity(words.len());
+    let mut lowered: Vec<String> = Vec::with_capacity(words.len());
+    for word in words {
+        let lower = word.to_lowercase();
+        let bare: String = lower.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+        let follows_clock = lowered
+            .last()
+            .is_some_and(|prev| prev.starts_with(|c: char| c.is_ascii_digit()));
+        if follows_clock
+            && (bare == "am" || bare == "pm")
+            && lower.trim_end_matches(['.', ',', '!']).replace('.', "") == bare
+        {
+            let prev = lowered.last_mut().expect("checked above");
+            *prev = format!("{}{bare}", prev.trim_end_matches(['.', ',']));
+            let prev = original.last_mut().expect("same length");
+            *prev = format!("{}{bare}", prev.trim_end_matches(['.', ',']));
+            continue;
+        }
+        original.push(word.to_owned());
+        lowered.push(lower);
+    }
+    (original, lowered)
+}
+
 /// A due time typed in a field: `6pm`, `at 6`, `in 20m`, `tomorrow at 9`, `tonight`.
 pub fn parse_due(text: &str, now: i64, offset: i64) -> Option<i64> {
-    let lower = text.trim().to_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
+    let (_, lowered) = merge_meridiem(text.split_whitespace().collect());
+    let words: Vec<&str> = lowered.iter().map(String::as_str).collect();
     parse_when(&words, now, offset)
         .or_else(|| match words.as_slice() {
             [clock] => parse_when(&["at", clock], now, offset),
@@ -295,6 +322,12 @@ fn parse_clock(word: &str) -> Option<(i64, i64, Meridiem)> {
     let (h, m) = match digits.split_once([':', '.']) {
         Some((h, m)) if m.len() == 2 => (h.parse().ok()?, m.parse().ok()?),
         Some(_) => return None,
+        // "630pm" (how speech-to-text often writes 6:30 p.m.); only with am/pm, so a bare
+        // "1830" or a year isn't read as a time.
+        None if meridiem != Meridiem::None && (3..=4).contains(&digits.len()) => {
+            let (h, m) = digits.split_at(digits.len() - 2);
+            (h.parse().ok()?, m.parse().ok()?)
+        }
         None => (digits.parse().ok()?, 0),
     };
     let valid_hour = match meridiem {
@@ -725,6 +758,53 @@ mod tests {
         ] {
             assert_eq!(parse_command(input, now(), OFFSET), None, "{input}");
         }
+    }
+
+    #[test]
+    fn spoken_and_spaced_meridiems() {
+        let remind = |input: &str| parse_command(input, now(), OFFSET);
+        assert_eq!(
+            remind("remind me at 6:30 p.m. to call Sam."),
+            Some(Command::Remind {
+                text: "call Sam".into(),
+                due: local(18, 30, 0)
+            })
+        );
+        assert_eq!(
+            remind("remind me at 6 pm to x"),
+            Some(Command::Remind {
+                text: "x".into(),
+                due: local(18, 0, 0)
+            })
+        );
+        assert_eq!(
+            remind("Remind me at 7.15am to x"),
+            Some(Command::Remind {
+                text: "x".into(),
+                due: local(7, 15, 1)
+            })
+        );
+        assert_eq!(parse_due("6 pm", now(), OFFSET), Some(local(18, 0, 0)));
+        assert_eq!(
+            remind("remind me at 630 pm to call Sam."),
+            Some(Command::Remind {
+                text: "call Sam".into(),
+                due: local(18, 30, 0)
+            })
+        );
+        assert_eq!(
+            parse_due("1830", now(), OFFSET),
+            None,
+            "no am/pm: not a time"
+        );
+        // "pm" alone after a non-clock word is left as text.
+        assert_eq!(
+            remind("remind me at 6 to email PM team"),
+            Some(Command::Remind {
+                text: "email PM team".into(),
+                due: local(18, 0, 0)
+            })
+        );
     }
 
     #[test]

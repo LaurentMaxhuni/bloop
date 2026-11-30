@@ -97,15 +97,21 @@ async fn downloads_verifies_and_transcribes() {
 async fn wake_phrase_through_vad_and_tiny_model() {
     let dir = std::path::PathBuf::from(std::env::var("BLOOP_WAKE_DIR").expect("BLOOP_WAKE_DIR"));
     let models = std::env::temp_dir().join("bloop-dictation-test");
-    if !dictation::is_installed(&models, Model::Tiny) {
-        dictation::download(&models, Model::Tiny, |_| {})
+    // BLOOP_WAKE_MODEL=base measures the default download instead of the smallest model.
+    let model = match std::env::var("BLOOP_WAKE_MODEL").as_deref() {
+        Ok("base") => Model::Base,
+        Ok("small") => Model::Small,
+        _ => Model::Tiny,
+    };
+    if !dictation::is_installed(&models, model) {
+        dictation::download(&models, model, |_| {})
             .await
             .expect("download");
     }
     let before = working_set();
-    let engine = dictation::Engine::load(&dictation::model_path(&models, Model::Tiny)).unwrap();
+    let engine = dictation::Engine::load(&dictation::model_path(&models, model)).unwrap();
     println!(
-        "tiny model resident: {:.0} MB",
+        "{model:?} model resident: {:.0} MB",
         (working_set() - before) as f64 / 1e6
     );
     let mut files: Vec<_> = std::fs::read_dir(&dir)

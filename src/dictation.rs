@@ -291,13 +291,6 @@ pub fn transcribe(_model: &Path, _audio: &[f32], _language: &str) -> Result<Stri
     Err("This build of bloop doesn't include dictation.".into())
 }
 
-/// The smallest installed model, for the always-listening wake pass.
-pub fn smallest_installed(data_dir: &Path) -> Option<Model> {
-    Model::ALL
-        .into_iter()
-        .find(|&model| is_installed(data_dir, model))
-}
-
 /// Samples per VAD frame (30 ms at 16 kHz).
 pub const FRAME: usize = 480;
 
@@ -414,8 +407,25 @@ pub fn wake_match(heard: &str) -> Option<String> {
         );
         let named = name.starts_with("bl") && name.len() <= 6;
         if greets && named {
-            let rest = words[start + 2..].join(" ");
-            return Some(rest);
+            // The rest as heard (keeping "6:30 p.m."): skip to the end of the name word.
+            let mut seen = 0;
+            let mut in_word = false;
+            let mut cut = heard.len();
+            for (i, ch) in heard.char_indices() {
+                let part = ch.is_alphanumeric() || ch == '\'';
+                if part && !in_word {
+                    seen += 1;
+                }
+                if !part && in_word && seen == start + 2 {
+                    cut = i;
+                    break;
+                }
+                in_word = part;
+            }
+            let rest = heard[cut..].trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-')
+            });
+            return Some(rest.trim_end().to_owned());
         }
     }
     None
@@ -463,8 +473,12 @@ mod wake_tests {
     fn wake_phrases() {
         assert_eq!(wake_match("Hey bloop."), Some(String::new()));
         assert_eq!(
+            wake_match("Hey bloop, remind me at 6:30 p.m. to call Sam."),
+            Some("remind me at 6:30 p.m. to call Sam.".into())
+        );
+        assert_eq!(
             wake_match("Hey Blue, remind me at 6 to call Sam."),
-            Some("remind me at 6 to call Sam".into())
+            Some("remind me at 6 to call Sam.".into())
         );
         assert_eq!(
             wake_match("Oh, hey bloop what's the time"),
