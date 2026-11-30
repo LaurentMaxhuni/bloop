@@ -1798,7 +1798,17 @@ impl Recorder {
             let flag = stop.clone();
             let thread = std::thread::Builder::new()
                 .name("bloop-mic".into())
-                .spawn(move || capture(&flag, &ready_tx))
+                .spawn(move || {
+                    let max =
+                        bloop::dictation::MAX_SECONDS * bloop::dictation::SAMPLE_RATE as usize;
+                    let mut audio = Vec::with_capacity(16_000 * 10);
+                    capture(&flag, &ready_tx, &mut |samples| {
+                        audio.extend_from_slice(samples);
+                        audio.len() < max
+                    })?;
+                    audio.truncate(max);
+                    Ok(audio)
+                })
                 .map_err(|e| e.to_string())?;
             match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
                 Ok(Ok(())) => Ok(Recorder {
@@ -1845,10 +1855,13 @@ impl std::fmt::Debug for Recorder {
 }
 
 #[cfg(windows)]
+/// Streams the default microphone as 16 kHz mono to `sink` until `stop` is set or `sink`
+/// returns false. `ready` hears once whether the microphone opened.
 fn capture(
     stop: &std::sync::atomic::AtomicBool,
     ready: &std::sync::mpsc::Sender<Result<(), String>>,
-) -> Result<Vec<f32>, String> {
+    sink: &mut dyn FnMut(&[f32]) -> bool,
+) -> Result<(), String> {
     use windows::Win32::{
         Foundation::CloseHandle,
         Media::Audio::{
@@ -1865,10 +1878,9 @@ fn capture(
         },
     };
     let rate = bloop::dictation::SAMPLE_RATE;
-    let max = bloop::dictation::MAX_SECONDS * rate as usize;
     // SAFETY: initialises COM for this worker thread only; balanced by CoUninitialize below.
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let result = (|| -> Result<Vec<f32>, String> {
+    let result = (|| -> Result<(), String> {
         let fail = |what: &str, e: windows::core::Error| format!("{what}: {}", e.message());
         // SAFETY: standard COM activation of the system device enumerator.
         let enumerator: IMMDeviceEnumerator =
@@ -1906,7 +1918,7 @@ fn capture(
         .map_err(|e| fail("Couldn't start the microphone", e))?;
         // SAFETY: an unnamed auto-reset event owned by this function and closed below.
         let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
-        let run = (|| -> Result<Vec<f32>, String> {
+        let run = (|| -> Result<(), String> {
             // SAFETY: the event handle is valid until CloseHandle below.
             unsafe { client.SetEventHandle(event) }.map_err(|e| e.to_string())?;
             // SAFETY: the client was initialised for capture above.
@@ -1915,8 +1927,9 @@ fn capture(
             // SAFETY: initialised client; stopped below before it is released.
             unsafe { client.Start() }.map_err(|e| fail("Couldn't start the microphone", e))?;
             let _ = ready.send(Ok(()));
-            let mut audio = Vec::with_capacity(rate as usize * 10);
-            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            let silence = vec![0.0f32; rate as usize];
+            let mut more = true;
+            while more && !stop.load(std::sync::atomic::Ordering::Acquire) {
                 // SAFETY: valid event handle; waits at most 100 ms so `stop` is seen promptly.
                 let _ = unsafe { WaitForSingleObject(event, 100) };
                 loop {
@@ -1934,26 +1947,22 @@ fn capture(
                         .map_err(|e| e.to_string())?;
                     let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
                     if silent || data.is_null() {
-                        audio.extend(std::iter::repeat_n(0.0, frames as usize));
+                        more &= sink(&silence[..(frames as usize).min(silence.len())]);
                     } else {
                         // SAFETY: the engine hands out `frames` mono f32 frames at `data`
                         // until ReleaseBuffer; they are copied out before releasing.
                         let samples = unsafe {
                             std::slice::from_raw_parts(data.cast::<f32>(), frames as usize)
                         };
-                        audio.extend_from_slice(samples);
+                        more &= sink(samples);
                     }
                     // SAFETY: releases exactly the frames GetBuffer handed out.
                     unsafe { capture.ReleaseBuffer(frames) }.map_err(|e| e.to_string())?;
                 }
-                if audio.len() >= max {
-                    audio.truncate(max);
-                    break;
-                }
             }
             // SAFETY: stops the stream started above.
             let _ = unsafe { client.Stop() };
-            Ok(audio)
+            Ok(())
         })();
         // SAFETY: closes the event created above; nothing waits on it any more.
         let _ = unsafe { CloseHandle(event) };
@@ -1967,6 +1976,99 @@ fn capture(
         let _ = ready.send(Err(error.clone()));
     }
     result
+}
+
+/// "Hey bloop": an always-on microphone stream cut into speech segments by a cheap voice
+/// detector. Segments go to `segments`; transcribing them is the caller's job. While
+/// paused, the microphone is closed (the Windows mic indicator goes out).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Listener {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Listener {
+    /// Starts listening. Errors (no microphone) are sent as `Err` and retried every 10 s.
+    pub fn start(segments: std::sync::mpsc::Sender<Result<Vec<f32>, String>>) -> Listener {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let (stop_flag, pause_flag) = (stop.clone(), paused.clone());
+        let thread = std::thread::Builder::new()
+            .name("bloop-wake-mic".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                while !stop_flag.load(Ordering::Acquire) {
+                    if pause_flag.load(Ordering::Acquire) {
+                        // Woken by `set_paused(false)` or drop.
+                        std::thread::park();
+                        continue;
+                    }
+                    let mut vad = bloop::dictation::Vad::new(700, 15.0);
+                    let (ready_tx, _ready_rx) = std::sync::mpsc::channel();
+                    let result = capture(&stop_flag, &ready_tx, &mut |samples| {
+                        for segment in vad.push(samples) {
+                            if segments.send(Ok(segment)).is_err() {
+                                stop_flag.store(true, Ordering::Release);
+                            }
+                        }
+                        !pause_flag.load(Ordering::Acquire)
+                    });
+                    if let Err(error) = result {
+                        if segments.send(Err(error)).is_err() {
+                            return;
+                        }
+                        std::thread::park_timeout(std::time::Duration::from_secs(10));
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (stop_flag, pause_flag);
+                    let _ = segments.send(Err(
+                        "\"Hey bloop\" isn't supported on this platform yet.".into(),
+                    ));
+                }
+            })
+            .ok();
+        Listener {
+            stop,
+            paused,
+            thread,
+        }
+    }
+
+    /// Closes the microphone while `paused` (fullscreen, dictating, music playing).
+    pub fn set_paused(&self, paused: bool) {
+        let was = self
+            .paused
+            .swap(paused, std::sync::atomic::Ordering::AcqRel);
+        if was
+            && !paused
+            && let Some(thread) = &self.thread
+        {
+            thread.thread().unpark();
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listener")
+    }
 }
 
 /// The window in front, to type dictated text back into it later.
@@ -2078,6 +2180,59 @@ mod tests {
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Listens for 20 s and reports this process's CPU time (the idle cost of "Hey bloop"
+    /// without transcription). Nothing is recorded or kept beyond segment lengths.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens the microphone for 20 s"]
+    fn wake_listener_idle_cpu() {
+        use windows::Win32::{
+            Foundation::FILETIME,
+            System::Threading::{GetCurrentProcess, GetProcessTimes},
+        };
+        fn cpu() -> f64 {
+            let (mut a, mut b, mut k, mut u) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            // SAFETY: valid out-pointers for the current process's times.
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) }
+                .unwrap();
+            let t = |f: FILETIME| {
+                ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) as f64 / 1e7
+            };
+            t(k) + t(u)
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = super::Listener::start(tx);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let (before, started) = (cpu(), std::time::Instant::now());
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        let used = cpu() - before;
+        let wall = started.elapsed().as_secs_f64();
+        let results: Vec<_> = rx.try_iter().collect();
+        assert!(
+            results.iter().all(|r| r.is_ok()),
+            "{:?}",
+            results.iter().find(|r| r.is_err())
+        );
+        let segments: Vec<usize> = results.into_iter().flatten().map(|s| s.len()).collect();
+        drop(listener);
+        println!(
+            "cpu {:.3}s over {:.1}s = {:.2}% of one core; segments {:?}",
+            used,
+            wall,
+            used / wall * 100.0,
+            segments
+        );
+        assert!(
+            used / wall < 0.05,
+            "listening should stay under 5% of one core"
+        );
     }
 
     /// Opens the default microphone for a second; only the sample count is checked.

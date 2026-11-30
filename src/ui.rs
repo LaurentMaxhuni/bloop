@@ -7,6 +7,7 @@ mod jobs;
 mod media;
 mod onboarding;
 mod rich;
+mod wake;
 
 pub use chats::ChatAction;
 pub use dashboard::{AppPage, ProfileEdit, RecordInput, Recording, ShortcutSlot};
@@ -145,6 +146,8 @@ pub enum Message {
     ShowDictationSetup,
     /// Media keys and volume from the notch.
     Media(platform::MediaControl),
+    /// "Hey bloop" on or off, and what the listener heard.
+    Wake(wake::Action),
     /// Re-read the coding tools' usage files (Usage page).
     RefreshUsage,
     UsageLoaded(Box<usage::Snapshot>),
@@ -397,6 +400,8 @@ pub struct Island {
     dictation: dictation::State,
     /// What's playing and the volume, as Windows last reported.
     now_playing: platform::NowPlaying,
+    /// "Hey bloop" listening.
+    wake: wake::State,
     /// Reads the usage files; replaced in tests.
     usage_reader: fn() -> usage::Snapshot,
     /// Starts the downloaded installer; replaced in tests.
@@ -512,6 +517,7 @@ impl Island {
             companion: companion::State::default(),
             dictation: dictation::State::default(),
             now_playing: platform::NowPlaying::default(),
+            wake: wake::State::default(),
             usage_reader: usage::read,
             installer_launcher: platform::launch_installer,
             release_page: None,
@@ -938,7 +944,11 @@ impl Island {
                 }
                 platform::Event::Toggle => return self.update(Message::Toggle),
                 platform::Event::Ask => return self.update(Message::AskClipboard),
-                platform::Event::Media(now) => self.now_playing = now,
+                platform::Event::Media(now) => {
+                    self.now_playing = now;
+                    // Music playing pauses "Hey bloop" (lyrics aren't requests).
+                    self.sync_wake_pause();
+                }
                 platform::Event::Dictate { prompt, pressed } => {
                     return self.update(Message::Dictation(dictation::Action::Hotkey {
                         prompt,
@@ -1021,7 +1031,9 @@ impl Island {
             }
             Message::Deadline(now) => return self.present_at(Event::Tick, now),
             Message::FullscreenPoll => {
-                return self.present(Event::Fullscreen(platform::fullscreen_active()));
+                let present = self.present(Event::Fullscreen(platform::fullscreen_active()));
+                // Also starts "Hey bloop" shortly after launch when it's switched on.
+                return Task::batch([present, self.sync_wake()]);
             }
             Message::PeekTest => {
                 // Close the panel first so the peek is visible on its own.
@@ -1705,7 +1717,12 @@ impl Island {
                 }
             }
             Message::Companion(action) => return self.companion_action(action),
-            Message::Dictation(action) => return self.dictation_action(action),
+            Message::Dictation(action) => {
+                // Dictating pauses "Hey bloop"; a finished model download can start it.
+                let task = self.dictation_action(action);
+                return Task::batch([task, self.sync_wake()]);
+            }
+            Message::Wake(action) => return self.wake_action(action),
             Message::Media(control) => return self.media_control(control),
             Message::ShowDictationSetup => {
                 self.page = AppPage::Dictation;
@@ -5404,6 +5421,46 @@ mod tests {
         // A paused track doesn't take over the pill.
         app.now_playing.track.as_mut().unwrap().playing = false;
         assert_ne!(app.pill_status(), "♪ Song · Band");
+    }
+
+    #[test]
+    fn wake_requests_never_send_by_themselves() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        let wake = |e| Message::Wake(Action::Event(e));
+        let _ = app.update(wake(WakeEvent::Woke));
+        assert_eq!(app.presence.state(), State::Peek, "listening is shown");
+        // A quick command runs locally.
+        let _ = app.update(wake(WakeEvent::Request(
+            "remind me in 5 minutes to stretch".into(),
+        )));
+        assert!(app.status.starts_with("Reminder set for"), "{}", app.status);
+        assert!(app.request.is_none());
+        // Anything else waits in the prompt.
+        let _ = app.update(wake(WakeEvent::Request("what's a monad".into())));
+        assert_eq!(app.input, "what's a monad");
+        assert!(app.is_open());
+        assert!(
+            app.request.is_none(),
+            "a wake request is never sent without Enter"
+        );
+        let _ = app.update(wake(WakeEvent::Error("No microphone found".into())));
+        assert_eq!(app.wake.error, "No microphone found");
+    }
+
+    #[test]
+    fn wake_toggle_without_a_model_explains_and_does_not_listen() {
+        let mut app = ready();
+        app.db_path = Some(
+            std::env::temp_dir()
+                .join("bloop-no-model")
+                .join("bloop.sqlite3"),
+        );
+        let _ = app.update(Message::Wake(wake::Action::Toggle(true)));
+        assert!(app.config.wake_word);
+        assert!(app.dictation.notice.contains("Download"));
+        let _ = app.update(Message::ShowPage(AppPage::Dictation));
+        let _ = app.dashboard_view();
     }
 
     fn fake_usage() -> usage::Snapshot {

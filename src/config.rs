@@ -251,6 +251,8 @@ pub struct Config {
     pub dictation_model: crate::dictation::Model,
     /// A whisper language code such as `en`, or `auto`.
     pub dictation_language: String,
+    /// Listen for "Hey bloop" (opt-in: keeps the microphone open).
+    pub wake_word: bool,
     /// Saved model profiles besides the main one (provider, endpoint and model above).
     pub profiles: Vec<Profile>,
     /// The profile new chats start on: 0 is the main one, else a saved profile's id.
@@ -362,6 +364,7 @@ struct ConfigFields {
     dictation_hold: bool,
     dictation_model: crate::dictation::Model,
     dictation_language: String,
+    wake_word: bool,
     profiles: Vec<Profile>,
     default_profile: u32,
     last_profile_id: u32,
@@ -394,6 +397,7 @@ impl Default for ConfigFields {
             dictation_hold: c.dictation_hold,
             dictation_model: c.dictation_model,
             dictation_language: c.dictation_language,
+            wake_word: c.wake_word,
             profiles: c.profiles,
             default_profile: c.default_profile,
             last_profile_id: c.last_profile_id,
@@ -436,6 +440,7 @@ impl From<StoredConfig> for Config {
             dictation_hold: f.dictation_hold,
             dictation_model: f.dictation_model,
             dictation_language: f.dictation_language,
+            wake_word: f.wake_word,
             // A hand-edited default that names no saved profile falls back to the main one.
             default_profile: if f.profiles.iter().any(|p| p.id == f.default_profile) {
                 f.default_profile
@@ -480,6 +485,7 @@ impl Default for Config {
             dictation_hold: true,
             dictation_model: crate::dictation::Model::default(),
             dictation_language: "auto".into(),
+            wake_word: false,
             profiles: Vec::new(),
             default_profile: 0,
             last_profile_id: 0,

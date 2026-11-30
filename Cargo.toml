@@ -29,7 +29,7 @@ iced = { version = "0.14", default-features = false, features = ["tiny-skia"] }
 # Select only DirectX 12 instead of loading unused GPU backends on Windows.
 wgpu = { version = "27", default-features = false, features = ["std", "wgsl", "dx12"] }
 tray-icon = "0.26"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Time", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Input_KeyboardAndMouse", "Win32_Media_Audio_Endpoints", "Media_Control", "Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_Security", "Win32_System_Registry", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemServices", "Win32_UI_Controls_Dialogs"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Time", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Input_KeyboardAndMouse", "Win32_Media_Audio_Endpoints", "Win32_System_ProcessStatus", "Media_Control", "Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_Security", "Win32_System_Registry", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemServices", "Win32_UI_Controls_Dialogs"] }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 global-hotkey = "0.9"

@@ -134,6 +134,14 @@ Desktop notes:
   switched to tap-to-start, tap-to-stop. Speech is turned into text on this computer with
   Whisper; nothing you say leaves it. If you switch windows before the text is ready, it goes
   to the clipboard instead of being typed. Windows only for now; recordings stop at 2 minutes.
+- **"Hey bloop".** Off by default; switch it on at **Dictation → Hey bloop** (it needs a
+  speech model). Then say "Hey bloop, remind me at 6 to call Sam" or "Hey bloop", pause, and
+  your request. Reminders, to-dos, notes and focus run right away; anything else lands in the
+  prompt and waits for you to press Enter, so a misheard wake never sends room talk to a model.
+  It listens on this computer only. Windows shows the microphone in use while it's on, and it
+  pauses in fullscreen, while you dictate and while music plays. Costs: about 0.1 % of one core
+  in a quiet room, about 87 MB of memory for the tiny model, and roughly 0.7 s of two cores for
+  each burst of speech it checks. Windows only.
 - **Usage.** The **Usage** page in the app window shows your coding tools' limits without
   any network request. For **Codex** it shows the 5-hour and weekly limits (percent used and
   when each resets) from Codex's own session logs, as of its last reply. For **Claude Code**

@@ -214,39 +214,76 @@ pub fn clean_text(segments: &[&str]) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Transcribes 16 kHz mono audio. `language` is a whisper code (`en`, `de`, …) or `auto`.
+/// A loaded speech model. Dictation loads one per use; "Hey bloop" keeps one (the smallest
+/// installed) while it listens.
+#[cfg(feature = "dictation")]
+pub struct Engine {
+    context: whisper_rs::WhisperContext,
+}
+
+#[cfg(feature = "dictation")]
+impl Engine {
+    pub fn load(model: &Path) -> Result<Engine, String> {
+        use whisper_rs::{WhisperContext, WhisperContextParameters};
+        whisper_rs::install_logging_hooks();
+        let model = model
+            .to_str()
+            .ok_or("The model path isn't valid Unicode.")?;
+        let context = WhisperContext::new_with_params(model, WhisperContextParameters::default())
+            .map_err(|e| format!("Couldn't load the speech model: {e}"))?;
+        Ok(Engine { context })
+    }
+
+    /// Transcribes 16 kHz mono audio. `language` is a whisper code (`en`, …) or `auto`;
+    /// `prompt` nudges spelling (the wake pass uses "Hey bloop.").
+    pub fn transcribe(
+        &self,
+        audio: &[f32],
+        language: &str,
+        prompt: Option<&str>,
+        threads: usize,
+    ) -> Result<String, String> {
+        use whisper_rs::{FullParams, SamplingStrategy};
+        if audio.len() < MIN_SAMPLES {
+            return Ok(String::new());
+        }
+        let mut state = self.context.create_state().map_err(|e| e.to_string())?;
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_n_threads(threads.max(1) as i32);
+        params.set_language(Some(language));
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_special(false);
+        params.set_print_timestamps(false);
+        params.set_no_timestamps(true);
+        params.set_suppress_blank(true);
+        if let Some(prompt) = prompt {
+            params.set_initial_prompt(prompt);
+        }
+        state
+            .full(params, audio)
+            .map_err(|e| format!("Transcription failed: {e}"))?;
+        let segments: Vec<String> = state
+            .as_iter()
+            .filter_map(|s| s.to_str_lossy().ok().map(|t| t.into_owned()))
+            .collect();
+        let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+        Ok(clean_text(&refs))
+    }
+}
+
+/// Threads for a one-off dictation: most of the machine, at most 8.
+pub fn dictation_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().min(8))
+}
+
+/// Transcribes 16 kHz mono audio with a freshly loaded model (dropped afterwards).
 #[cfg(feature = "dictation")]
 pub fn transcribe(model: &Path, audio: &[f32], language: &str) -> Result<String, String> {
-    use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
     if audio.len() < MIN_SAMPLES {
         return Ok(String::new());
     }
-    whisper_rs::install_logging_hooks();
-    let model = model
-        .to_str()
-        .ok_or("The model path isn't valid Unicode.")?;
-    let context = WhisperContext::new_with_params(model, WhisperContextParameters::default())
-        .map_err(|e| format!("Couldn't load the speech model: {e}"))?;
-    let mut state = context.create_state().map_err(|e| e.to_string())?;
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
-    params.set_n_threads(threads as i32);
-    params.set_language(Some(language));
-    params.set_print_progress(false);
-    params.set_print_realtime(false);
-    params.set_print_special(false);
-    params.set_print_timestamps(false);
-    params.set_no_timestamps(true);
-    params.set_suppress_blank(true);
-    state
-        .full(params, audio)
-        .map_err(|e| format!("Transcription failed: {e}"))?;
-    let segments: Vec<String> = state
-        .as_iter()
-        .filter_map(|s| s.to_str_lossy().ok().map(|t| t.into_owned()))
-        .collect();
-    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
-    Ok(clean_text(&refs))
+    Engine::load(model)?.transcribe(audio, language, None, dictation_threads())
 }
 
 #[cfg(not(feature = "dictation"))]
@@ -254,8 +291,200 @@ pub fn transcribe(_model: &Path, _audio: &[f32], _language: &str) -> Result<Stri
     Err("This build of bloop doesn't include dictation.".into())
 }
 
+/// The smallest installed model, for the always-listening wake pass.
+pub fn smallest_installed(data_dir: &Path) -> Option<Model> {
+    Model::ALL
+        .into_iter()
+        .find(|&model| is_installed(data_dir, model))
+}
+
+/// Samples per VAD frame (30 ms at 16 kHz).
+pub const FRAME: usize = 480;
+
+/// A cheap energy-based voice detector that cuts the microphone stream into speech
+/// segments. It adapts to the room's noise floor and keeps a short pre-roll so the first
+/// syllable isn't clipped. Runs on every frame, so it must stay trivial.
+#[derive(Debug)]
+pub struct Vad {
+    floor: f32,
+    pending: Vec<f32>,
+    preroll: std::collections::VecDeque<f32>,
+    segment: Vec<f32>,
+    speech_frames: u32,
+    silent_frames: u32,
+    in_speech: bool,
+    /// Silence that ends a segment, in frames.
+    hangover: u32,
+    /// Longest segment kept, in samples (longer speech is cut and emitted).
+    max_len: usize,
+}
+
+/// Frames of speech needed to start a segment (90 ms).
+const START_FRAMES: u32 = 3;
+/// Pre-roll kept before a segment starts (300 ms).
+const PREROLL: usize = 10 * FRAME;
+/// Quietest level ever treated as speech, whatever the room.
+const MIN_RMS: f32 = 0.006;
+
+impl Vad {
+    /// `hangover_ms` of silence ends a segment; segments are cut at `max_secs`.
+    pub fn new(hangover_ms: u32, max_secs: f32) -> Vad {
+        Vad {
+            floor: 0.002,
+            pending: Vec::with_capacity(FRAME),
+            preroll: std::collections::VecDeque::with_capacity(PREROLL),
+            segment: Vec::new(),
+            speech_frames: 0,
+            silent_frames: 0,
+            in_speech: false,
+            hangover: (hangover_ms / 30).max(1),
+            max_len: (max_secs * SAMPLE_RATE as f32) as usize,
+        }
+    }
+
+    /// Feeds samples; returns any segments that finished.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+        let mut done = Vec::new();
+        for &s in samples {
+            self.pending.push(s);
+            if self.pending.len() == FRAME {
+                let frame = std::mem::replace(&mut self.pending, Vec::with_capacity(FRAME));
+                if let Some(segment) = self.frame(&frame) {
+                    done.push(segment);
+                }
+            }
+        }
+        done
+    }
+
+    fn frame(&mut self, frame: &[f32]) -> Option<Vec<f32>> {
+        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+        let loud = rms > (self.floor * 3.0).max(MIN_RMS);
+        if !self.in_speech {
+            // Track the noise floor only outside speech; rise slowly, fall quickly.
+            let rate = if rms > self.floor { 0.01 } else { 0.2 };
+            self.floor += (rms - self.floor) * rate;
+            self.preroll.extend(frame);
+            while self.preroll.len() > PREROLL {
+                self.preroll.pop_front();
+            }
+            self.speech_frames = if loud { self.speech_frames + 1 } else { 0 };
+            if self.speech_frames >= START_FRAMES {
+                self.in_speech = true;
+                self.silent_frames = 0;
+                self.segment = self.preroll.drain(..).collect();
+            }
+            return None;
+        }
+        self.segment.extend_from_slice(frame);
+        self.silent_frames = if loud { 0 } else { self.silent_frames + 1 };
+        if self.silent_frames >= self.hangover || self.segment.len() >= self.max_len {
+            self.in_speech = false;
+            self.speech_frames = 0;
+            return Some(std::mem::take(&mut self.segment));
+        }
+        None
+    }
+}
+
+/// If `heard` starts with the wake phrase ("hey bloop", also as whisper tends to hear it:
+/// "hey blue", "hi bloop", "okay blub"…), returns what followed it, possibly empty.
+pub fn wake_match(heard: &str) -> Option<String> {
+    let cleaned: String = heard
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    // Whisper sometimes adds a filler first ("Oh, hey bloop").
+    for start in 0..words.len().min(2) {
+        let (Some(greeting), Some(name)) = (words.get(start), words.get(start + 1)) else {
+            break;
+        };
+        let greeting = greeting.to_lowercase();
+        let name = name.to_lowercase();
+        let greets = matches!(
+            greeting.as_str(),
+            "hey" | "hi" | "ok" | "okay" | "yo" | "hay"
+        );
+        let named = name.starts_with("bl") && name.len() <= 6;
+        if greets && named {
+            let rest = words[start + 2..].join(" ");
+            return Some(rest);
+        }
+    }
+    None
+}
+
 /// Whether this build can transcribe.
 pub const AVAILABLE: bool = cfg!(feature = "dictation");
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    fn tone(secs: f32, amp: f32) -> Vec<f32> {
+        (0..(secs * SAMPLE_RATE as f32) as usize)
+            .map(|i| amp * (i as f32 * 0.07).sin())
+            .collect()
+    }
+
+    #[test]
+    fn vad_cuts_speech_bursts() {
+        let mut vad = Vad::new(600, 10.0);
+        let mut audio = vec![0.0005; 16_000];
+        audio.extend(tone(1.0, 0.2));
+        audio.extend(vec![0.0005; 16_000]);
+        audio.extend(tone(0.5, 0.2));
+        audio.extend(vec![0.0005; 16_000]);
+        let segments = vad.push(&audio);
+        assert_eq!(segments.len(), 2);
+        // Each holds the burst plus pre-roll and hangover, not the long silences.
+        assert!((16_000..=16_000 + PREROLL + 12_000).contains(&segments[0].len()));
+        assert!(segments[1].len() < segments[0].len());
+    }
+
+    #[test]
+    fn vad_ignores_steady_noise_and_cuts_long_speech() {
+        let mut vad = Vad::new(600, 2.0);
+        // A steady hum becomes the floor rather than speech.
+        assert!(vad.push(&tone(5.0, 0.004)).is_empty());
+        let segments = vad.push(&tone(5.0, 0.3));
+        assert!(!segments.is_empty());
+        assert!(segments.iter().all(|s| s.len() <= 2 * 16_000 + FRAME));
+    }
+
+    #[test]
+    fn wake_phrases() {
+        assert_eq!(wake_match("Hey bloop."), Some(String::new()));
+        assert_eq!(
+            wake_match("Hey Blue, remind me at 6 to call Sam."),
+            Some("remind me at 6 to call Sam".into())
+        );
+        assert_eq!(
+            wake_match("Oh, hey bloop what's the time"),
+            Some("what's the time".into())
+        );
+        assert_eq!(
+            wake_match("Okay, blub. todo milk"),
+            Some("todo milk".into())
+        );
+        for miss in [
+            "",
+            "Hello there",
+            "hey there bloop",
+            "the blue jacket",
+            "hey blueberry pancakes",
+        ] {
+            assert_eq!(wake_match(miss), None, "{miss}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

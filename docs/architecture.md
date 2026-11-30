@@ -513,3 +513,28 @@ play, pause, skip, volume and ear glyphs, re-cut from lucide-static 1.61.0 with 
 
 The notch also gained a mic button (dictate into the prompt). Dictation's first use opens the
 Dictation page to download a model, rather than registering global shortcuts by default.
+
+
+## "Hey bloop" (2026-11-30)
+
+Opt-in (`wake_word`, default off) because an open microphone conflicts with "minimal CPU while
+idle"; the costs are measured and shown on the README.
+
+- **Listener** (`platform::Listener`): the dictation capture code, refactored to stream into a
+  callback, feeds `dictation::Vad`, an energy detector with an adaptive noise floor, 90 ms to
+  start, 300 ms pre-roll and 700 ms hangover. Speech bursts go to a channel. While paused, the
+  thread parks with the microphone closed (the Windows indicator goes out); the UI unparks it.
+- **Wake thread** (`ui/wake.rs`): keeps the smallest installed model loaded, ignores bursts over
+  4 s, and transcribes the rest on 2 threads with the initial prompt "Hey bloop." (without it,
+  the tiny model hears "Hey Blue"). `dictation::wake_match` accepts a greeting (hey, hi, okay…)
+  plus a short word starting with "bl", optionally after one filler word. A bare wake waits
+  8 s for the next burst as the request.
+- **Safety.** A request never reaches a model by itself, since a false wake would send room
+  conversation to a cloud provider. `companion::parse_command` matches run locally; anything else
+  fills the prompt and opens the notch.
+- **Pausing.** In fullscreen or on the lock screen (presence hidden), while dictating, and while
+  a media session is playing (lyrics). The start/stop check rides the existing 2 s fullscreen
+  poll, so it adds no timer of its own.
+- Considered: openWakeWord or Porcupine (a new ONNX runtime or a proprietary key), and keeping
+  Whisper running on everything (CPU). The VAD gate plus tiny Whisper reuses what dictation
+  already ships.

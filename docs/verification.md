@@ -1135,3 +1135,21 @@ difference, indented code blocks streamed in chunks, also appears at baseline `1
   the mic button with no model opens the Dictation page.
 - Icon font: all 34 glyphs are present (the `icons` tests) at 12.9 KB.
 - Not verified on screen; media and volume are Windows only.
+
+
+## "Hey bloop" (2026-11-30)
+
+- `wake_phrase_through_vad_and_tiny_model` (opt-in): six Windows TTS clips (two voices, padded
+  with room-level silence) went through the same VAD and tiny-model pass. All three positives
+  woke ("Hey bloop. Remind me at 6 to call Sam." gave the request "Remind me at 6 to call Sam")
+  and none of the three negatives did ("The blue jacket…", "Hey, can you pass me the salt?").
+  Each burst took about 0.7 s on 2 threads (release). The tiny model added 87 MB to the working
+  set.
+- `wake_listener_idle_cpu` (opt-in): 20 s of listening in a quiet room used 0.016 s of CPU
+  (0.08 % of one core), opened the real microphone without errors, and produced no segments.
+- Unit tests: VAD segmentation (bursts, steady hum as noise floor, long speech cut), wake-phrase
+  matching (variants, fillers, misses such as "hey blueberry pancakes"). UI tests: a wake request
+  is never sent by itself (quick commands run, other text fills the prompt), errors show, and
+  switching it on without a model explains what to do.
+- Not verified: real speech from the user's microphone (only TTS clips), noisy rooms, false-wake
+  rates over long periods, the pause behaviour on screen, Linux (not supported).

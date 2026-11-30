@@ -451,6 +451,28 @@ impl Island {
             .spacing(10),
         ));
 
+        page = page.push(field(
+            "Hey bloop",
+            column![
+                toggler(self.config.wake_word)
+                    .label("Listen for \"Hey bloop\"")
+                    .text_size(14)
+                    .on_toggle(|on| Message::Wake(super::wake::Action::Toggle(on))),
+                note(
+                    "Say \"Hey bloop\" and then what you need: \"Hey bloop, remind me at 6 to \
+                     call Sam\" runs right away; anything else lands in the prompt for you to \
+                     send. It listens on this computer only, and Windows shows the microphone \
+                     in use while it's on. It pauses in fullscreen, while you dictate and while \
+                     music plays."
+                        .into()
+                ),
+            ]
+            .spacing(6),
+        ));
+        if !self.wake.error.is_empty() {
+            page = page.push(text(&self.wake.error).size(13).color(t.destructive));
+        }
+
         let languages: Vec<Language> = LANGUAGES.iter().map(|&(c, n)| Language(c, n)).collect();
         let current = languages
             .iter()
