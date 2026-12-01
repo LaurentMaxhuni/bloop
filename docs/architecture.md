@@ -572,3 +572,29 @@ a tinted icon tile. Music shows the mascot and an equalizer. Plain peeks keep th
   presentation.
 - Considered: swapping the system cursor for an animated one (`SetSystemCursor`). It would
   change the cursor for every app and stay changed if bloop crashed, so it was rejected.
+
+## Slides and weather (2026-12-01)
+
+Clicking the hover pill now opens a compact panel with three slides (`ui/slides.rs`) instead
+of the chat: Now (clock, date, next reminder or focus, optional weather), Music (the Now
+Playing card) and Controls. The chat is still the full-size panel. It opens from the shortcut,
+"Hey bloop", dictation into the prompt, the slides' chat button, or a click on a peek about a
+reply. A click on a reminder or focus peek opens the slides.
+
+- Presence is unchanged: both panels are `State::Open`. `slides::Panel` picks the content,
+  and `size_for(Shape::Expanded)` picks the size. That is the pill's width + 140 by 208 for
+  the slides, and the chat panel as before. Switching panels while open retargets the same
+  spring and re-cuts the region.
+- The clock ticks once a second only while the Now slide is open. Nothing ticks while the
+  notch is closed.
+- **Weather is a new network connection,** so it is opt-in (off by default) and listed on
+  the privacy page. The user chose approximate location from the IP address over typing a
+  city. `weather::locate` asks ipapi.co once, when weather is turned on or on Refresh
+  location, and the place is saved in the config. `weather::current` asks Open-Meteo, with
+  coordinates rounded to two decimals, only when the Now slide is showing and the last
+  reading is older than 30 minutes. No background polling, no key. Replies are capped at
+  16 KB and parsed into numbers; the city has control characters stripped.
+- Considered: Windows' location API (precise but needs a permission prompt and WinRT
+  plumbing); a typed city with Open-Meteo's geocoder (one service fewer, more typing).
+- Debug builds accept `BLOOP_DEBUG_SLIDE=<n>` to open a slide at start, for screenshots
+  without simulated input.

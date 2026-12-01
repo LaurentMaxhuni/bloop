@@ -1192,3 +1192,25 @@ Not checked yet:
   shows (otherwise `type_text` refuses), placement in Notepad (real caret) and in Chrome
   (pointer fallback), and a monitor with a different scale.
 - Screenshots of the new pill, the notification tiles and the media card.
+
+## Slides and weather (2026-12-01)
+
+Checked:
+- fmt, clippy (`-D warnings`) and all tests pass. New UI state tests:
+  - a hover-pill click opens the compact slides, and the shortcut opens the chat;
+  - peeks open what they're about;
+  - slides wrap with the arrow keys;
+  - only the open Now slide ticks the clock or fetches weather, and a fresh reading isn't
+    fetched again.
+  Library tests: location and weather parsing (errors, out-of-range values, control
+  characters), WMO code descriptions, and the long date.
+- `cargo test --lib weather -- --include-ignored` reached both live services: ipapi.co
+  returned a place, then Open-Meteo returned −1.6 °C, clear.
+- Screenshots of all three slides with the dev build (`BLOOP_DEBUG_SLIDE`, scratch data
+  folder, dark theme): Now with the clock and date, Music with a browser video playing, and
+  Controls with the six tiles. All fit the 208 px panel.
+
+Not checked:
+- The weather on screen in the app; the Now slide was captured with weather off.
+- Switching between slides and chat on screen, the light theme, and the Linux build. CI checks
+  Linux.
