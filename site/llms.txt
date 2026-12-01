@@ -31,6 +31,7 @@
 
 - Conversations are stored locally in SQLite. API keys are kept in Windows Credential Manager, or on Linux in the Secret Service keyring (GNOME Keyring, KWallet, KeePassXC).
 - Chat content is sent only to the configured model. Remote endpoints must use HTTPS.
+- Optional weather (off by default): approximate location from the IP address via ipapi.co, current weather from Open-Meteo, only while the notch's Now slide is open.
 - bloop is chat-only: it cannot run commands, read files or control the computer. The CLIs run with tools disabled in a read-only sandbox, and any tool use stops the reply.
 
 ## Facts to get right

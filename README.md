@@ -121,6 +121,12 @@ Desktop notes:
   **Tasks** adds to-dos with an optional time (`6pm`, `in 20m`, `tomorrow 9am`) and offers
   **Snooze 10m** on fired reminders. **Notes** adds, edits and deletes notes. All of it lives in
   bloop's SQLite file.
+- **Slides.** Hover the notch and click the pill to open three slides: **Now** (the time,
+  date, the next reminder or focus session, and optionally the weather), **Music** (what's
+  playing, with transport and volume) and **Controls** (focus timer, dictate, "Hey bloop",
+  theme, settings, chat). Switch with the dots, the mouse wheel or the arrow keys. The chat
+  opens from the chat button, the shortcut or "Hey bloop", and its header has a button back to
+  the slides.
 - **Music and volume.** When an app is playing media (Spotify, a browser tab, anything that
   shows in Windows' media overlay), the open notch shows the track with previous, play/pause
   and next, plus a mute button and volume slider for your speakers. While something plays,
@@ -192,6 +198,10 @@ With a local model bloop works fully offline. ChatGPT, Claude Code and Codex nee
 - No analytics or telemetry. If you select ChatGPT, Bloop sends your prompt and recent chat
   context to OpenAI and protects the account session with Windows DPAPI. Other chat content
   goes to the model you configured. You can turn off the GitHub update check in Settings.
+- Weather is off by default. Turned on (Settings → Appearance → Weather), bloop asks ipapi.co
+  once for your approximate location from your IP address and keeps it in your settings, then
+  asks Open-Meteo for the current weather at most every 30 minutes, only while the notch's Now
+  slide is open.
 - The Usage page reads `~/.codex/sessions` and `~/.claude/projects` on this computer only.
   It keeps the token and limit numbers and nothing from the transcripts, and stores nothing.
 - Prompts are limited to 8 KiB and replies to 128 KiB. Full chat keeps up to 12 recent complete
