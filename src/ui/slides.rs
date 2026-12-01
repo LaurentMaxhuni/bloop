@@ -175,12 +175,17 @@ impl Island {
             .slides
             .weather
             .is_some_and(|(_, at)| at.elapsed() < weather::REFRESH);
-        let Some(place) = self.config.weather_place.clone() else {
-            return Task::none();
-        };
         if !self.config.weather || !showing || fresh || self.slides.weather_busy {
             return Task::none();
         }
+        let Some(place) = self.config.weather_place.clone() else {
+            // The first lookup failed or never finished: try it again now that the slide
+            // is open (an error shows instead after a failure, so this doesn't loop).
+            if self.slides.weather_error.is_empty() {
+                return self.locate();
+            }
+            return Task::none();
+        };
         self.slides.weather_busy = true;
         Task::perform(async move { weather::current(&place).await }, |r| {
             Message::Slides(Action::Weather(r))

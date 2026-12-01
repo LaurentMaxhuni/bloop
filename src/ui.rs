@@ -3880,6 +3880,23 @@ mod tests {
     }
 
     #[test]
+    fn weather_without_a_place_retries_the_lookup_on_the_now_slide() {
+        let mut app = ready();
+        app.config.weather = true;
+        hover(&mut app);
+        let _ = app.update(Message::OpenClick);
+        assert!(app.slides.weather_busy, "looks the place up again");
+        let _ = app.update(Message::Slides(slides::Action::Located(Err(
+            "offline".into()
+        ))));
+        let _ = app.update(Message::Slides(slides::Action::Show(0)));
+        assert!(
+            !app.slides.weather_busy,
+            "after a failure it waits for Try again"
+        );
+    }
+
+    #[test]
     fn notifications_keep_their_icon_and_plain_peeks_stay_plain() {
         let mut app = ready();
         let _ = app.notify(live::Notice::Reminder, "Reminder: stretch".into());
