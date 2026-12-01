@@ -3772,6 +3772,38 @@ mod tests {
     }
 
     #[test]
+    fn dictation_from_the_controls_slide_lands_in_the_visible_chat() {
+        let mut app = ready();
+        hover(&mut app);
+        let _ = app.update(Message::OpenClick);
+        assert_eq!(app.slides.panel, slides::Panel::Slides);
+        app.dictation.prompt = true;
+        app.dictation.phase = dictation::Phase::Transcribing;
+        let _ = app.update(Message::Dictation(dictation::Action::Transcribed(Ok(
+            "hello there".into(),
+        ))));
+        assert_eq!(app.input, "hello there");
+        assert_eq!(app.slides.panel, slides::Panel::Chat);
+    }
+
+    #[test]
+    fn turning_weather_back_on_fetches_with_the_saved_place() {
+        let mut app = ready();
+        hover(&mut app);
+        let _ = app.update(Message::OpenClick);
+        app.config.weather_place = Some(bloop::weather::Place {
+            latitude: 1.0,
+            longitude: 2.0,
+            city: String::new(),
+        });
+        let _ = app.update(Message::Slides(slides::Action::SetWeather(true)));
+        assert!(
+            app.slides.weather_busy,
+            "fetches without asking for the place again"
+        );
+    }
+
+    #[test]
     fn notifications_keep_their_icon_and_plain_peeks_stay_plain() {
         let mut app = ready();
         let _ = app.notify(live::Notice::Reminder, "Reminder: stretch".into());

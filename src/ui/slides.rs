@@ -134,7 +134,8 @@ impl Island {
                 if on && self.config.weather_place.is_none() {
                     return Task::batch([save, self.locate()]);
                 }
-                return save;
+                // Back on with a saved place: fetch now if the Now slide is showing.
+                return Task::batch([save, self.refresh_weather()]);
             }
             Action::SetFahrenheit(on) => {
                 return self.apply_live(move |c| c.weather_fahrenheit = on);
