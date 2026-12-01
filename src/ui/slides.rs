@@ -1,0 +1,506 @@
+//! The open notch's home: three slides (Now, Music, Controls) shown when the pill is
+//! clicked. The chat is one button away, and opens directly from the shortcut, "Hey bloop",
+//! dictation into the prompt, or a click on a peek about a reply.
+
+use super::{Island, Message, SHOULDER, live, live::Notice};
+use crate::{
+    icons::{self, Icon},
+    platform,
+    presence::Shape,
+    style::{self, MEDIUM, Variant},
+};
+use bloop::{companion, weather};
+use iced::{
+    Alignment, Element, Length, Padding, Task, Theme,
+    widget::{Space, button, column, container, mouse_area, row, text},
+};
+use std::time::Instant;
+
+/// What the open notch shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Panel {
+    Slides,
+    #[default]
+    Chat,
+}
+
+pub const SLIDES: usize = 3;
+const NOW: usize = 0;
+const MUSIC: usize = 1;
+/// The slides panel's height; its width is the pill's plus this.
+pub const HEIGHT: f32 = 208.0;
+pub const EXTRA_WIDTH: f32 = 140.0;
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Show(usize),
+    /// -1 or +1, wrapping (arrow keys and the mouse wheel).
+    Step(i32),
+    OpenChat,
+    OpenSlides,
+    /// The clock's once-a-second tick while the Now slide shows.
+    Clock,
+    Located(Result<weather::Place, String>),
+    Weather(Result<weather::Weather, String>),
+    SetWeather(bool),
+    SetFahrenheit(bool),
+    RefreshLocation,
+}
+
+#[derive(Debug, Default)]
+pub struct State {
+    pub panel: Panel,
+    pub slide: usize,
+    /// The last reading and when it arrived.
+    pub weather: Option<(weather::Weather, Instant)>,
+    pub weather_busy: bool,
+    pub weather_error: String,
+}
+
+impl Island {
+    /// Which panel a click on the pill opens: the hover pill, or a reminder or focus notice,
+    /// opens the slides; a reply that is streaming and other notices open the chat.
+    pub(super) fn panel_for_click(&self, from_hover: bool) -> Panel {
+        if self.request.is_some() {
+            return Panel::Chat;
+        }
+        if from_hover {
+            return Panel::Slides;
+        }
+        match self.presence.message().map(|m| self.notice_for(m)) {
+            Some(Notice::Reminder | Notice::Focus) => Panel::Slides,
+            _ => Panel::Chat,
+        }
+    }
+
+    /// Switches the open notch between slides and chat, resizing it.
+    pub(super) fn set_panel(&mut self, panel: Panel) -> Task<Message> {
+        if self.slides.panel == panel {
+            return Task::none();
+        }
+        self.slides.panel = panel;
+        if !self.is_open() {
+            return Task::none();
+        }
+        self.retarget(Shape::Expanded, Instant::now());
+        let mut tasks = vec![self.update_region()];
+        match panel {
+            Panel::Chat => tasks.push(iced::widget::operation::focus("prompt")),
+            Panel::Slides => tasks.push(self.refresh_weather()),
+        }
+        Task::batch(tasks)
+    }
+
+    pub(super) fn slides_action(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::Show(slide) => {
+                self.slides.slide = slide.min(SLIDES - 1);
+                return self.refresh_weather();
+            }
+            Action::Step(step) => {
+                let n = SLIDES as i32;
+                self.slides.slide = (self.slides.slide as i32 + step).rem_euclid(n) as usize;
+                return self.refresh_weather();
+            }
+            Action::OpenChat => return self.set_panel(Panel::Chat),
+            Action::OpenSlides => return self.set_panel(Panel::Slides),
+            Action::Clock => {}
+            Action::Located(result) => {
+                self.slides.weather_busy = false;
+                match result {
+                    Ok(place) => {
+                        self.slides.weather_error.clear();
+                        self.slides.weather = None;
+                        let save = self.apply_live(move |c| c.weather_place = Some(place.clone()));
+                        return Task::batch([save, self.refresh_weather()]);
+                    }
+                    Err(error) => self.slides.weather_error = error,
+                }
+            }
+            Action::Weather(result) => {
+                self.slides.weather_busy = false;
+                match result {
+                    Ok(reading) => {
+                        self.slides.weather_error.clear();
+                        self.slides.weather = Some((reading, Instant::now()));
+                    }
+                    Err(error) => self.slides.weather_error = error,
+                }
+            }
+            Action::SetWeather(on) => {
+                self.slides.weather = None;
+                self.slides.weather_error.clear();
+                let save = self.apply_live(move |c| c.weather = on);
+                if on && self.config.weather_place.is_none() {
+                    return Task::batch([save, self.locate()]);
+                }
+                return save;
+            }
+            Action::SetFahrenheit(on) => {
+                return self.apply_live(move |c| c.weather_fahrenheit = on);
+            }
+            Action::RefreshLocation => return self.locate(),
+        }
+        Task::none()
+    }
+
+    /// Asks for the approximate place (weather switched on, or the user asked).
+    fn locate(&mut self) -> Task<Message> {
+        if !self.config.weather || self.slides.weather_busy {
+            return Task::none();
+        }
+        self.slides.weather_busy = true;
+        Task::perform(weather::locate(), |r| Message::Slides(Action::Located(r)))
+    }
+
+    /// Fetches the weather if the Now slide is on screen and the reading is missing or
+    /// older than [`weather::REFRESH`]. Never runs in the background.
+    pub(super) fn refresh_weather(&mut self) -> Task<Message> {
+        let showing =
+            self.is_open() && self.slides.panel == Panel::Slides && self.slides.slide == NOW;
+        let fresh = self
+            .slides
+            .weather
+            .is_some_and(|(_, at)| at.elapsed() < weather::REFRESH);
+        let Some(place) = self.config.weather_place.clone() else {
+            return Task::none();
+        };
+        if !self.config.weather || !showing || fresh || self.slides.weather_busy {
+            return Task::none();
+        }
+        self.slides.weather_busy = true;
+        Task::perform(async move { weather::current(&place).await }, |r| {
+            Message::Slides(Action::Weather(r))
+        })
+    }
+
+    /// Whether the clock needs its once-a-second tick.
+    pub(super) fn clock_ticking(&self) -> bool {
+        self.is_open() && self.slides.panel == Panel::Slides && self.slides.slide == NOW
+    }
+
+    /// The slides panel: a header with the dots and buttons, then the current slide.
+    pub(super) fn slides_content(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let dot = |i: usize| {
+            let on = self.slides.slide == i;
+            button(Space::new().width(if on { 16 } else { 6 }).height(6))
+                .padding(0)
+                .on_press(Message::Slides(Action::Show(i)))
+                .style(move |_: &Theme, status| button::Style {
+                    background: Some(
+                        iced::Color {
+                            a: if on {
+                                1.0
+                            } else if matches!(status, button::Status::Hovered) {
+                                0.6
+                            } else {
+                                0.3
+                            },
+                            ..t.foreground
+                        }
+                        .into(),
+                    ),
+                    border: iced::Border {
+                        radius: 3.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+        };
+        let mut dots = row![].spacing(5).align_y(Alignment::Center);
+        for i in 0..SLIDES {
+            dots = dots.push(dot(i));
+        }
+        let header = row![
+            self.mascot(22.0),
+            dots,
+            Space::new().width(Length::Fill),
+            self.small_button(
+                Icon::MessagesSquare,
+                "Chat",
+                "Ask bloop",
+                Message::Slides(Action::OpenChat)
+            ),
+            self.small_button(Icon::ChevronUp, "Hide", "Hide", Message::Toggle),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let slide = match self.slides.slide {
+            NOW => self.now_slide(),
+            MUSIC => self.music_slide(),
+            _ => self.controls_slide(),
+        };
+        let body = mouse_area(container(slide).height(Length::Fill).center_y(Length::Fill))
+            .on_scroll(|delta| {
+                let d = match delta {
+                    iced::mouse::ScrollDelta::Lines { x, y } => x + y,
+                    iced::mouse::ScrollDelta::Pixels { x, y } => (x + y) / 40.0,
+                };
+                Message::Slides(Action::Step(if d > 0.0 { -1 } else { 1 }))
+            });
+        column![header, body]
+            .spacing(8)
+            .padding(Padding {
+                top: 8.0,
+                bottom: 14.0,
+                left: SHOULDER + 16.0,
+                right: SHOULDER + 16.0,
+            })
+            .into()
+    }
+
+    fn now_slide(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let (now, offset) = (bloop::model::unix_seconds(), platform::utc_offset_secs());
+        let mut left = column![
+            text(companion::clock(now, offset)).size(34).font(MEDIUM),
+            text(companion::long_date(now, offset))
+                .size(13)
+                .color(t.muted_foreground),
+        ]
+        .spacing(2);
+        let next = self
+            .companion
+            .focus_until
+            .filter(|&until| until > now)
+            .map(|until| format!("Focus until {}", companion::clock(until, offset)))
+            .or_else(|| {
+                self.companion.data.next_reminder().and_then(|task| {
+                    let due = task.due?;
+                    Some(format!(
+                        "{} · {}",
+                        task.text,
+                        companion::when(due, now, offset)
+                    ))
+                })
+            });
+        if let Some(next) = next {
+            left = left.push(Space::new().height(6)).push(
+                row![
+                    iced::widget::canvas(live::Tile {
+                        notice: Notice::Reminder
+                    })
+                    .width(16)
+                    .height(16),
+                    text(super::fit_line(&next, 34).into_owned())
+                        .size(12)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        let weather: Element<'_, Message> = if !self.config.weather {
+            button(text("Show the weather").size(12).color(t.muted_foreground))
+                .padding([4, 8])
+                .style(style::btn(t, Variant::Ghost))
+                .on_press(Message::Slides(Action::SetWeather(true)))
+                .into()
+        } else if let Some((reading, _)) = self.slides.weather {
+            let (label, symbol) = weather::describe(reading.code, reading.day);
+            let city = self
+                .config
+                .weather_place
+                .as_ref()
+                .map_or("", |p| p.city.as_str());
+            column![
+                row![
+                    text(symbol).size(26),
+                    text(reading.degrees(self.config.weather_fahrenheit))
+                        .size(30)
+                        .font(MEDIUM),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                text(label).size(12),
+                text(city).size(12).color(t.muted_foreground),
+            ]
+            .align_x(Alignment::End)
+            .spacing(1)
+            .into()
+        } else if !self.slides.weather_error.is_empty() {
+            column![
+                text(super::fit_line(&self.slides.weather_error, 28).into_owned())
+                    .size(12)
+                    .color(t.muted_foreground),
+                button(text("Try again").size(12))
+                    .padding([3, 8])
+                    .style(style::btn(t, Variant::Ghost))
+                    .on_press(Message::Slides(Action::RefreshLocation)),
+            ]
+            .align_x(Alignment::End)
+            .into()
+        } else {
+            text("Checking the weather…")
+                .size(12)
+                .color(t.muted_foreground)
+                .into()
+        };
+        row![left.width(Length::Fill), weather]
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    fn music_slide(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        self.media_row().unwrap_or_else(|| {
+            container(
+                text(
+                    "Nothing is playing. Music from Spotify, a browser or any app that shows in \
+                      Windows' media overlay appears here.",
+                )
+                .size(12)
+                .color(t.muted_foreground),
+            )
+            .center_x(Length::Fill)
+            .into()
+        })
+    }
+
+    fn controls_slide(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let tile = |icon: Icon, label: String, on: bool, message: Message| {
+            let glyph: Element<'_, Message> = if self.icons_ready {
+                text(icon.codepoint().to_string())
+                    .font(icons::FONT)
+                    .size(18)
+                    .into()
+            } else {
+                Space::new().height(18).into()
+            };
+            button(
+                column![glyph, text(label).size(11).wrapping(text::Wrapping::None)]
+                    .spacing(6)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill),
+            )
+            .padding([10, 4])
+            .width(Length::Fill)
+            .style(style::btn(
+                t,
+                if on {
+                    Variant::Primary
+                } else {
+                    Variant::Secondary
+                },
+            ))
+            .on_press(message)
+        };
+        let focusing = self
+            .companion
+            .focus_until
+            .is_some_and(|until| until > bloop::model::unix_seconds());
+        let focus = if focusing {
+            tile(
+                Icon::Square,
+                "Stop focus".into(),
+                true,
+                Message::Companion(super::companion::Action::StopFocus),
+            )
+        } else {
+            tile(
+                Icon::Star,
+                "Focus 25m".into(),
+                false,
+                Message::Companion(super::companion::Action::StartFocus(25 * 60)),
+            )
+        };
+        let listening = self.dictation.phase != super::dictation::Phase::Idle;
+        let dictate = tile(
+            Icon::Mic,
+            if listening { "Stop" } else { "Dictate" }.into(),
+            listening,
+            Message::Dictation(super::dictation::Action::MicButton),
+        );
+        let wake = tile(
+            Icon::Sparkles,
+            "Hey bloop".into(),
+            self.config.wake_word,
+            Message::Wake(super::wake::Action::Toggle(!self.config.wake_word)),
+        );
+        let (theme_icon, theme_label) = if self.light() {
+            (Icon::Moon, "Dark")
+        } else {
+            (Icon::Sun, "Light")
+        };
+        let theme = tile(theme_icon, theme_label.into(), false, Message::Theme);
+        let settings = tile(
+            Icon::SlidersHorizontal,
+            "Settings".into(),
+            false,
+            Message::OpenWindow,
+        );
+        let chat = tile(
+            Icon::MessagesSquare,
+            "Chat".into(),
+            false,
+            Message::Slides(Action::OpenChat),
+        );
+        column![
+            row![focus, dictate, wake].spacing(8),
+            row![theme, settings, chat].spacing(8),
+        ]
+        .spacing(8)
+        .into()
+    }
+
+    /// The Now slide's weather settings, on the Appearance page.
+    pub(super) fn weather_settings(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let mut section = column![
+            iced::widget::toggler(self.config.weather)
+                .label("Weather on the notch")
+                .on_toggle(|on| Message::Slides(Action::SetWeather(on))),
+            text(
+                "Shows the weather on the Now slide. bloop asks ipapi.co once for your approximate \
+                 location (from your IP address, about city level), then Open-Meteo for the \
+                 current weather, at most every 30 minutes and only while the slide is open."
+            )
+            .size(12)
+            .color(t.muted_foreground),
+        ]
+        .spacing(8);
+        if self.config.weather {
+            let place =
+                self.config
+                    .weather_place
+                    .as_ref()
+                    .map_or("Not found yet".to_owned(), |p| {
+                        if p.city.is_empty() {
+                            "Found".to_owned()
+                        } else {
+                            p.city.clone()
+                        }
+                    });
+            section = section
+                .push(
+                    iced::widget::toggler(self.config.weather_fahrenheit)
+                        .label("Fahrenheit")
+                        .on_toggle(|on| Message::Slides(Action::SetFahrenheit(on))),
+                )
+                .push(
+                    row![
+                        text(format!("Location: {place}")).size(13),
+                        Space::new().width(Length::Fill),
+                        button(text("Refresh location").size(12))
+                            .padding([4, 10])
+                            .style(style::btn(t, Variant::Outline))
+                            .on_press_maybe(
+                                (!self.slides.weather_busy)
+                                    .then_some(Message::Slides(Action::RefreshLocation))
+                            ),
+                    ]
+                    .align_y(Alignment::Center),
+                );
+            if !self.slides.weather_error.is_empty() {
+                section = section.push(
+                    text(self.slides.weather_error.as_str())
+                        .size(12)
+                        .color(t.destructive),
+                );
+            }
+        }
+        section.into()
+    }
+}

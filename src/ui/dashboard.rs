@@ -517,6 +517,7 @@ impl Island {
             self.section(Icon::Star, "Bloop", self.bloop_section()),
             self.section(Icon::Sparkles, "Motion", self.motion_section()),
             self.section(Icon::PanelTop, "Notch", self.notch_section()),
+            self.section(Icon::Sun, "Weather", self.weather_settings()),
         ]
         .spacing(28)
         .into()

@@ -8,6 +8,7 @@ mod live;
 mod media;
 mod onboarding;
 mod rich;
+mod slides;
 mod wake;
 
 pub use chats::ChatAction;
@@ -149,6 +150,8 @@ pub enum Message {
     Media(platform::MediaControl),
     /// The dictation bubble's window exists; make it a no-activate overlay.
     BubbleOpened(window::Id),
+    /// The slides panel: switching slides, opening the chat, the clock and the weather.
+    Slides(slides::Action),
     /// "Hey bloop" on or off, and what the listener heard.
     Wake(wake::Action),
     /// Re-read the coding tools' usage files (Usage page).
@@ -230,6 +233,8 @@ pub enum Message {
     Escape(window::Id),
     /// Up (true) or Down in the notch: step through this chat's earlier prompts.
     Recall(window::Id, bool),
+    /// Left or right arrow while nothing has focus: the previous or next slide.
+    SlideKey(window::Id, i32),
     /// Ctrl+N in the notch.
     NewChatKey(window::Id),
     OnboardNext,
@@ -403,6 +408,8 @@ pub struct Island {
     dictation: dictation::State,
     /// What's playing and the volume, as Windows last reported.
     now_playing: platform::NowPlaying,
+    /// The open notch's slides (Now, Music, Controls) and which panel is showing.
+    slides: slides::State,
     /// Recent notifications and the icon tile each one gets (see `live::Notice`).
     notices: Vec<(String, live::Notice)>,
     /// "Hey bloop" listening.
@@ -523,6 +530,7 @@ impl Island {
             dictation: dictation::State::default(),
             now_playing: platform::NowPlaying::default(),
             notices: Vec::new(),
+            slides: slides::State::default(),
             wake: wake::State::default(),
             usage_reader: usage::read,
             installer_launcher: platform::launch_installer,
@@ -765,6 +773,24 @@ impl Island {
                     Message::Recall(id, key == iced::keyboard::key::Named::ArrowUp),
                 ),
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key:
+                        iced::keyboard::Key::Named(
+                            key @ (iced::keyboard::key::Named::ArrowLeft
+                            | iced::keyboard::key::Named::ArrowRight),
+                        ),
+                    modifiers,
+                    ..
+                }) if status == iced::event::Status::Ignored && modifiers.is_empty() => {
+                    Some(Message::SlideKey(
+                        id,
+                        if key == iced::keyboard::key::Named::ArrowLeft {
+                            -1
+                        } else {
+                            1
+                        },
+                    ))
+                }
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Character(c),
                     modifiers,
                     ..
@@ -812,6 +838,12 @@ impl Island {
         if self.config.auto_update {
             events.push(iced::time::every(Duration::from_secs(15)).map(Message::UpdateTick));
         }
+        if self.clock_ticking() {
+            events.push(
+                iced::time::every(Duration::from_secs(1))
+                    .map(|_| Message::Slides(slides::Action::Clock)),
+            );
+        }
         if self.animating() {
             // Redraw-synced frames, only while the notch is moving.
             events.push(window::frames().map(Message::Frame));
@@ -857,7 +889,20 @@ impl Island {
         match message {
             Message::Window(id) => {
                 self.window = id;
-                return self.place_window(platform::Target::Current);
+                let place = self.place_window(platform::Target::Current);
+                // Debug builds: `BLOOP_DEBUG_SLIDE=<n>` opens slide n, for screenshots without
+                // driving the desktop.
+                #[cfg(debug_assertions)]
+                if let Some(slide) = std::env::var("BLOOP_DEBUG_SLIDE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
+                    self.slides.slide = slide.min(slides::SLIDES - 1);
+                    let open = self.present(Event::Shortcut);
+                    let panel = self.set_panel(slides::Panel::Slides);
+                    return Task::batch([place, open, panel]);
+                }
+                return place;
             }
             Message::NotchPrepared(id) => {
                 // Presence may have hidden the notch (a fullscreen app) while it was prepared.
@@ -1110,6 +1155,14 @@ impl Island {
                 if value.len() <= MAX_PROMPT {
                     self.input = value;
                     self.recall = None;
+                }
+            }
+            Message::SlideKey(id, step) => {
+                if self.window == Some(id)
+                    && self.is_open()
+                    && self.slides.panel == slides::Panel::Slides
+                {
+                    return self.slides_action(slides::Action::Step(step));
                 }
             }
             Message::Recall(id, up) => {
@@ -1739,6 +1792,7 @@ impl Island {
             Message::Wake(action) => return self.wake_action(action),
             Message::Media(control) => return self.media_control(control),
             Message::BubbleOpened(id) => return self.bubble_opened(id),
+            Message::Slides(action) => return self.slides_action(action),
             Message::ShowDictationSetup => {
                 self.page = AppPage::Dictation;
                 let window = self.open_app_window();
@@ -2220,9 +2274,22 @@ impl Island {
         } else {
             platform::Target::Current
         };
+        // The pill's click opens the slides; the shortcut, "Hey bloop" and the rest the chat.
+        let panel = match (&event, state_before) {
+            (Event::Click, State::Hover) => self.panel_for_click(true),
+            (Event::Click, _) => self.panel_for_click(false),
+            _ => slides::Panel::Chat,
+        };
         self.presence.on(event, now);
         let (state, shape) = (self.presence.state(), self.presence.shape());
+        if state == State::Open && state_before != State::Open {
+            self.slides.panel = panel;
+        }
         let mut tasks = Vec::new();
+        if state == State::Open && state_before != State::Open {
+            // The Now slide's weather, if it is stale.
+            tasks.push(self.refresh_weather());
+        }
         if state == State::Hover && state_before != State::Hover {
             self.react(Mood::Perk, 0.6);
         }
@@ -2279,6 +2346,10 @@ impl Island {
         let (w, h) = match shape {
             Shape::Sliver => NotchWidth::SLIVER,
             Shape::Compact => self.config.notch_width.compact(),
+            Shape::Expanded if self.slides.panel == slides::Panel::Slides => {
+                let (w, _) = self.config.notch_width.compact();
+                (w + slides::EXTRA_WIDTH, slides::HEIGHT)
+            }
             Shape::Expanded => {
                 let (w, h) = self.config.notch_width.panel();
                 (w, panel_height(h, self.work_height))
@@ -2704,6 +2775,7 @@ impl Island {
         let rect = self.notch_rect();
         let content: Element<'_, Message> = match shape {
             Shape::Sliver => Space::new().into(),
+            Shape::Expanded if self.slides.panel == slides::Panel::Slides => self.slides_content(),
             Shape::Expanded => self.panel_content(),
             Shape::Compact => self.pill_content(),
         };
@@ -2779,6 +2851,12 @@ impl Island {
                 "Settings",
                 "Settings",
                 Message::OpenWindow,
+            ))
+            .push(self.icon_button(
+                Icon::PanelTop,
+                "Home",
+                "Time, music and controls",
+                Message::Slides(slides::Action::OpenSlides),
             ))
             .push(self.icon_button(Icon::ChevronUp, "Hide", "Hide", Message::Toggle));
         let separator = container(Space::new())
@@ -3581,6 +3659,89 @@ mod tests {
         // Tests don't run as an AppImage; behave like a copy that can install updates.
         app.can_self_update = || true;
         app
+    }
+
+    fn hover(app: &mut Island) {
+        let _ = app.present(Event::CursorEntered);
+        let _ = app.present_at(Event::Tick, Instant::now() + Duration::from_secs(1));
+        assert_eq!(app.presence.state(), State::Hover);
+    }
+
+    #[test]
+    fn the_pill_opens_the_slides_and_the_shortcut_opens_the_chat() {
+        let mut app = ready();
+        hover(&mut app);
+        let _ = app.update(Message::OpenClick);
+        assert!(app.is_open());
+        assert_eq!(app.slides.panel, slides::Panel::Slides);
+        let slides = app.size_for(Shape::Expanded);
+        assert!(
+            slides.height < 260.0,
+            "the slides panel is compact: {slides:?}"
+        );
+        let _ = app.update(Message::Slides(slides::Action::OpenChat));
+        assert_eq!(app.slides.panel, slides::Panel::Chat);
+        assert!(app.size_for(Shape::Expanded).height > slides.height);
+        let _ = app.update(Message::Toggle);
+        assert!(!app.is_open());
+        // The shortcut (and "Hey bloop", which uses it) goes straight to the chat.
+        let _ = app.update(Message::Toggle);
+        assert!(app.is_open());
+        assert_eq!(app.slides.panel, slides::Panel::Chat);
+    }
+
+    #[test]
+    fn clicking_a_peek_opens_what_it_is_about() {
+        let mut app = ready();
+        let _ = app.notify(live::Notice::Reminder, "Reminder: stretch".into());
+        let _ = app.update(Message::OpenClick);
+        assert_eq!(app.slides.panel, slides::Panel::Slides);
+        let _ = app.update(Message::Toggle);
+        let _ = app.notify(live::Notice::Error, "Reply failed".into());
+        let _ = app.update(Message::OpenClick);
+        assert!(app.is_open());
+        assert_eq!(app.slides.panel, slides::Panel::Chat);
+    }
+
+    #[test]
+    fn slides_wrap_and_only_the_now_slide_ticks_or_fetches_weather() {
+        let mut app = ready();
+        hover(&mut app);
+        let _ = app.update(Message::OpenClick);
+        assert!(app.clock_ticking());
+        // Weather is off by default: nothing is fetched.
+        assert!(!app.slides.weather_busy);
+        let _ = app.update(Message::SlideKey(app.window.unwrap(), -1));
+        assert_eq!(app.slides.slide, slides::SLIDES - 1);
+        assert!(!app.clock_ticking());
+        let _ = app.update(Message::Slides(slides::Action::Step(1)));
+        assert_eq!(app.slides.slide, 0);
+        // On, with a place: opening the Now slide asks once, then the reading stays fresh.
+        app.config.weather = true;
+        app.config.weather_place = Some(bloop::weather::Place {
+            latitude: 48.2,
+            longitude: 16.4,
+            city: "Vienna".into(),
+        });
+        let _ = app.update(Message::Slides(slides::Action::Show(1)));
+        assert!(!app.slides.weather_busy, "not on the Now slide");
+        let _ = app.update(Message::Slides(slides::Action::Show(0)));
+        assert!(app.slides.weather_busy);
+        let reading = bloop::weather::Weather {
+            temperature: 4.0,
+            code: 3,
+            day: true,
+        };
+        let _ = app.update(Message::Slides(slides::Action::Weather(Ok(reading))));
+        assert!(!app.slides.weather_busy);
+        let _ = app.update(Message::Slides(slides::Action::Show(0)));
+        assert!(
+            !app.slides.weather_busy,
+            "a fresh reading isn't fetched again"
+        );
+        // Closed: no clock.
+        let _ = app.update(Message::Toggle);
+        assert!(!app.clock_ticking());
     }
 
     #[test]
