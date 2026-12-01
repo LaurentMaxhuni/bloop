@@ -94,6 +94,11 @@ pub fn load(path: Option<PathBuf>) -> Task<Message> {
 }
 
 impl Island {
+    /// No companion change or reload is running or queued (quitting waits for this).
+    pub(super) fn companion_idle(&self) -> bool {
+        !self.companion.running && self.companion.queue.is_empty()
+    }
+
     /// The data was loaded on an earlier local day.
     fn companion_is_stale(&self) -> bool {
         self.companion
@@ -214,6 +219,14 @@ impl Island {
             // The running change or load finished: the next queued one may start.
             self.companion.running = false;
             let next = self.companion_next();
+            if self.quitting {
+                // Every accepted change is saved before bloop exits.
+                return if self.idle_storage() {
+                    Task::batch([next, self.drained()])
+                } else {
+                    next
+                };
+            }
             let this = self.companion_loaded(action);
             return Task::batch([this, next]);
         }

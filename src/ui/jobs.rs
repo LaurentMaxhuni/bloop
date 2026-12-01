@@ -150,8 +150,12 @@ impl Island {
         )
     }
 
-    fn drained(&mut self) -> Task<Message> {
+    pub(super) fn drained(&mut self) -> Task<Message> {
         if self.quitting {
+            if !self.companion_idle() {
+                // The companion's last change finishes the quit (see `companion_action`).
+                return Task::none();
+            }
             if self.failed_saves.is_empty() {
                 return iced::exit();
             }
@@ -179,7 +183,7 @@ impl Island {
 
     /// Whether every queued write has finished.
     pub(super) fn idle_storage(&self) -> bool {
-        !self.saving && self.jobs.is_empty()
+        !self.saving && self.jobs.is_empty() && self.companion_idle()
     }
 
     pub(super) fn job_done(&mut self, done: Done) -> Task<Message> {
@@ -248,6 +252,8 @@ mod tests {
         let mut island = Island::new(bloop::launch::Launch::Manual).0;
         island.window = Some(iced::window::Id::unique());
         island.loading = false;
+        // The startup companion load has finished.
+        island.companion.running = false;
         island.db_path = Some("unused.sqlite3".into());
         let chat = Chat {
             id: 42,

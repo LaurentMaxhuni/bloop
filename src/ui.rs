@@ -869,7 +869,14 @@ impl Island {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        if self.quitting && !matches!(message, Message::JobDone(_) | Message::Frame(_)) {
+        if self.quitting
+            && !matches!(
+                message,
+                Message::JobDone(_)
+                    | Message::Frame(_)
+                    | Message::Companion(companion::Action::Loaded(_))
+            )
+        {
             return Task::none();
         }
         if !matches!(
@@ -3661,6 +3668,8 @@ mod tests {
         let (mut app, _) = Island::new(Launch::Manual);
         app.window = Some(window::Id::unique());
         app.loading = false;
+        // The startup companion load has finished too.
+        app.companion.running = false;
         app.storage_disabled = true;
         // Tests don't run as an AppImage; behave like a copy that can install updates.
         app.can_self_update = || true;
@@ -3808,9 +3817,7 @@ mod tests {
     #[test]
     fn companion_changes_run_one_at_a_time_in_order() {
         let mut app = ready();
-        assert!(app.companion.running, "the startup load is running");
         let loaded = || Message::Companion(companion::Action::Loaded(Ok(Default::default())));
-        let _ = app.update(loaded());
         assert!(!app.companion.running);
         for name in ["walk", "read"] {
             let _ = app.update(Message::Companion(companion::Action::Apply(
@@ -3826,6 +3833,26 @@ mod tests {
         );
         let _ = app.update(loaded());
         assert!(!app.companion.running);
+    }
+
+    #[test]
+    fn quitting_waits_for_queued_companion_changes() {
+        let mut app = ready();
+        let loaded = || Message::Companion(companion::Action::Loaded(Ok(Default::default())));
+        let _ = app.update(loaded());
+        for name in ["walk", "read"] {
+            let _ = app.update(Message::Companion(companion::Action::Apply(
+                bloop::companion::Change::AddHabit(name.into()),
+            )));
+        }
+        let _ = app.update(Message::Quit);
+        assert!(app.quitting);
+        assert!(!app.idle_storage(), "companion changes still pending");
+        // Their results are still handled while quitting, and run the rest of the queue.
+        let _ = app.update(loaded());
+        assert!(app.companion.running, "the queued change runs before exit");
+        let _ = app.update(loaded());
+        assert!(app.idle_storage());
     }
 
     #[test]
