@@ -2027,10 +2027,9 @@ pub struct Listener {
 impl Listener {
     /// Starts listening. Errors (no microphone) are sent as `Err` and retried every 10 s.
     pub fn start(segments: std::sync::mpsc::Sender<Result<Vec<f32>, String>>) -> Listener {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
+        #[cfg(windows)]
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, atomic::AtomicBool};
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let (stop_flag, pause_flag) = (stop.clone(), paused.clone());
