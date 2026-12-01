@@ -406,6 +406,40 @@ pub fn when(at: i64, now: i64, offset: i64) -> String {
     }
 }
 
+/// `Tuesday, 1 December`, local.
+pub fn long_date(at: i64, offset: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const WEEKDAYS: [&str; 7] = [
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+    ];
+    let local = local_day(at, offset);
+    let (_, month, day) = civil(local);
+    format!(
+        "{}, {day} {}",
+        WEEKDAYS[local.rem_euclid(7) as usize],
+        MONTHS[month as usize - 1]
+    )
+}
+
 /// Days since the epoch to (year, month, day).
 fn civil(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
@@ -688,6 +722,14 @@ mod tests {
 
     fn local(h: i64, m: i64, day_offset: i64) -> i64 {
         day_start(now(), OFFSET) + day_offset * DAY + h * 3600 + m * 60
+    }
+
+    #[test]
+    fn long_date_names_the_local_day() {
+        // 2026-12-01 23:30 UTC is still Tuesday in UTC, but Wednesday at UTC+1.
+        let at = 1_796_167_800;
+        assert_eq!(long_date(at, 0), "Tuesday, 1 December");
+        assert_eq!(long_date(at, 3600), "Wednesday, 2 December");
     }
 
     #[test]
