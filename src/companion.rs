@@ -494,6 +494,12 @@ fn connect(path: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
+/// Whether `text` would be accepted as a to-do, note or habit (the UI checks before it
+/// clears the input, so a rejected draft isn't lost).
+pub fn validate_text(text: &str) -> Result<(), String> {
+    checked(text).map(|_| ())
+}
+
 fn checked(text: &str) -> Result<&str, String> {
     let text = text.trim();
     if text.is_empty() {

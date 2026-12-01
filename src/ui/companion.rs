@@ -228,7 +228,13 @@ impl Island {
                 };
             }
             let this = self.companion_loaded(action);
-            return Task::batch([this, next]);
+            // An update install waiting for storage to settle continues once it has.
+            let resume = if self.install_after_save && self.idle_storage() {
+                self.drained()
+            } else {
+                Task::none()
+            };
+            return Task::batch([this, next, resume]);
         }
         let c = &mut self.companion;
         match action {
@@ -288,12 +294,21 @@ impl Island {
                         }
                     }
                 };
+                if let Err(error) = companion::validate_text(&c.task_input) {
+                    c.error = error;
+                    return Task::none();
+                }
                 let text = std::mem::take(&mut c.task_input);
                 c.due_input.clear();
                 return self.companion_apply(Change::AddTask { text, due });
             }
             Action::NoteInput(v) => c.note_input = v,
             Action::AddNote => {
+                // Checked first: a rejected note keeps its draft (and its edit target).
+                if let Err(error) = companion::validate_text(&c.note_input) {
+                    c.error = error;
+                    return Task::none();
+                }
                 let text = std::mem::take(&mut c.note_input);
                 let change = match c.note_editing.take() {
                     Some(id) => Change::EditNote(id, text),
@@ -313,6 +328,10 @@ impl Island {
             }
             Action::HabitInput(v) => c.habit_input = v,
             Action::AddHabit => {
+                if let Err(error) = companion::validate_text(&c.habit_input) {
+                    c.error = error;
+                    return Task::none();
+                }
                 let name = std::mem::take(&mut c.habit_input);
                 return self.companion_apply(Change::AddHabit(name));
             }

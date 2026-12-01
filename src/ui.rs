@@ -3856,6 +3856,30 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_note_keeps_its_draft() {
+        let mut app = ready();
+        let long = "x".repeat(bloop::companion::MAX_TEXT + 1);
+        app.companion.note_input = long.clone();
+        let _ = app.update(Message::Companion(companion::Action::AddNote));
+        assert_eq!(app.companion.note_input, long);
+        assert!(!app.companion.error.is_empty());
+        assert!(!app.companion.running, "nothing was sent");
+    }
+
+    #[test]
+    fn a_deferred_update_resumes_when_companion_work_finishes() {
+        let mut app = ready();
+        let _ = app.update(Message::Companion(companion::Action::Apply(
+            bloop::companion::Change::AddHabit("walk".into()),
+        )));
+        app.install_after_save = true;
+        let _ = app.update(Message::Companion(companion::Action::Loaded(Ok(
+            Default::default(),
+        ))));
+        assert!(!app.install_after_save, "the install was picked up again");
+    }
+
+    #[test]
     fn notifications_keep_their_icon_and_plain_peeks_stay_plain() {
         let mut app = ready();
         let _ = app.notify(live::Notice::Reminder, "Reminder: stretch".into());
