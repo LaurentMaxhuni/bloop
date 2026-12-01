@@ -545,3 +545,30 @@ idle"; the costs are measured and shown on the README.
 - Spoken times: tiny writes "6:30 p.m." as "630 pm". `parse_clock` accepts 3–4 digit times only
   when am/pm follows. `merge_meridiem` joins a separate am/pm word onto the clock, and
   `wake_match` returns the request as heard instead of rebuilding it from words.
+
+## Live activities and the dictation bubble (2026-12-01)
+
+The compact notch now works like a phone's dynamic island: a wing on each side of the words
+(`ui/live.rs`). Dictation shows an orange mic orb and voice bars. A tagged notification shows
+a tinted icon tile. Music shows the mascot and an equalizer. Plain peeks keep the mascot pill.
+
+- **Notices.** `Event::Peek` still carries only text, so `presence.rs` is unchanged. Instead,
+  `Island::notify` and `pin_notice` remember the last six messages with their `live::Notice`,
+  and the pill looks the visible message up. A queued peek keeps its tag.
+- **Mic level.** `platform::MicLevel` is an `AtomicU32` holding the f32 RMS of each capture
+  packet. The UI reads it on its 33 ms animation tick and smooths it (fast attack, slow
+  release). Nothing new polls: ticks run only while dictating, or while music plays and the
+  pill or panel is showing. Reduce motion keeps the shapes still, but the bars still follow
+  the voice.
+- **The bubble.** When dictating into another app, a third Iced window (92 × 34, created on
+  first use, then hidden and reused) sits under that app's text caret. The caret position comes
+  from `GetGUIThreadInfo` and `ClientToScreen`. Chromium, Electron and UWP apps often report no
+  caret, so the bubble then sits beside the mouse pointer. It must never become the foreground
+  window, because `type_text` refuses when the foreground changed. So Iced creates it hidden
+  (`visible: false`, so Iced never calls `set_visible`). `platform::prepare_bubble` adds
+  `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, and `show_bubble` places it with
+  `SWP_NOACTIVATE | SWP_SHOWWINDOW`. Its round ends are a window region, as with the notch,
+  because the DX12 swapchain is opaque. Not `WS_EX_LAYERED`, which breaks flip-model
+  presentation.
+- Considered: swapping the system cursor for an animated one (`SetSystemCursor`). It would
+  change the cursor for every app and stay changed if bloop crashed, so it was rejected.

@@ -1165,3 +1165,30 @@ difference, indented code blocks streamed in chunks, also appears at baseline `1
 - `BLOOP_WAKE_MODEL=base`: 157 MB, 1.5 s per burst, and the first positive clip lost its wake
   phrase, which is why the wake pass is pinned to Fast (tiny: 87 MB, about 0.7 s, 7/7 clips).
 - `NowPlaying` and `Track` carry `allow(dead_code)` off Windows; Linux still unchecked locally.
+
+## Live activities and the dictation bubble (2026-12-01)
+
+Checked:
+- `cargo clippy --all-targets --features dictation -- -D warnings` and
+  `cargo build --features dictation` pass. Toolchain here: libclang from the `libclang` PyPI
+  wheel (`LIBCLANG_PATH`), CMake 4.5 and `CMAKE_GENERATOR="Visual Studio 16 2019"`, because the
+  VS 2022 install has no C++ compiler.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass
+  (default features).
+- Unit tests in `ui/live.rs`: level-to-height mapping, voice bars rising with level and peaking
+  in the middle, smoothing, the equalizer moving while playing and holding still when paused,
+  the bubble outline, and which notices get a tile.
+- The bubble waits for its window on first use: an action that arrives before `BubbleOpened`
+  doesn't mark it shown, and it appears once the window exists.
+- UI state tests: notices are tagged and looked up (and capped at six). Animation ticks run only
+  while something is live, never for the sliver, and stay still with reduce motion on. The bubble
+  shows only when dictating into another app, hides after transcription, and its window id is
+  dropped when it closes.
+
+Not checked yet:
+- On screen: the bubble and pill were not exercised in a live dictation yet.
+- The Linux cross clippy: a native dependency needs `x86_64-linux-gnu-gcc`, which isn't
+  installed here, so PR CI checks Linux. The new platform functions have no-op Linux branches. Still to check in a real run: the foreground window is unchanged after the bubble
+  shows (otherwise `type_text` refuses), placement in Notepad (real caret) and in Chrome
+  (pointer fallback), and a monitor with a different scale.
+- Screenshots of the new pill, the notification tiles and the media card.
