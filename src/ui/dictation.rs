@@ -245,8 +245,9 @@ impl Island {
                         self.input.push(' ');
                     }
                     self.input.push_str(&text);
+                    // Open on the chat, also when dictation started from the Controls slide.
                     let open = if self.is_open() {
-                        Task::none()
+                        self.set_panel(super::slides::Panel::Chat)
                     } else {
                         self.present(Event::Shortcut)
                     };
