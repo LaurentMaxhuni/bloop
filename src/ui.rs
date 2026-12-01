@@ -1,9 +1,15 @@
 mod app_window;
 mod chats;
+mod companion;
 mod dashboard;
+mod dictation;
 mod jobs;
+mod live;
+mod media;
 mod onboarding;
 mod rich;
+mod slides;
+mod wake;
 
 pub use chats::ChatAction;
 pub use dashboard::{AppPage, ProfileEdit, RecordInput, Recording, ShortcutSlot};
@@ -30,6 +36,7 @@ use bloop::{
     secrets::{self, KeySource},
     storage,
     update::{self, Release, Version},
+    usage,
 };
 use iced::{
     Alignment, Element, Length, Padding, Size, Subscription, Task, Theme,
@@ -110,7 +117,8 @@ pub enum Message {
     /// Linux: the hidden notch has its window type and can be shown.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NotchPrepared(window::Id),
-    Loaded(Result<storage::Loaded, String>),
+    /// Boxed: `Loaded` (settings included) is much larger than the other messages.
+    Loaded(Box<Result<storage::Loaded, String>>),
     /// A queued storage job finished (see `jobs`).
     JobDone(jobs::Done),
     Platform(platform::Event),
@@ -132,6 +140,23 @@ pub enum Message {
     Deadline(Instant),
     FullscreenPoll,
     PeekTest,
+    /// To-dos, reminders, notes, habits and focus.
+    Companion(companion::Action),
+    /// Dictation shortcuts, recording, transcription and the Dictation page.
+    Dictation(dictation::Action),
+    /// Open the app window on the Dictation page.
+    ShowDictationSetup,
+    /// Media keys and volume from the notch.
+    Media(platform::MediaControl),
+    /// The dictation bubble's window exists; make it a no-activate overlay.
+    BubbleOpened(window::Id),
+    /// The slides panel: switching slides, opening the chat, the clock and the weather.
+    Slides(slides::Action),
+    /// "Hey bloop" on or off, and what the listener heard.
+    Wake(wake::Action),
+    /// Re-read the coding tools' usage files (Usage page).
+    RefreshUsage,
+    UsageLoaded(Box<usage::Snapshot>),
     Frame(Instant),
     /// The conversation's scroll position or content size changed.
     Scrolled(scrollable::Viewport),
@@ -208,6 +233,8 @@ pub enum Message {
     Escape(window::Id),
     /// Up (true) or Down in the notch: step through this chat's earlier prompts.
     Recall(window::Id, bool),
+    /// Left or right arrow while nothing has focus: the previous or next slide.
+    SlideKey(window::Id, i32),
     /// Ctrl+N in the notch.
     NewChatKey(window::Id),
     OnboardNext,
@@ -373,6 +400,22 @@ pub struct Island {
     update_failures: u32,
     /// The "ready" peek waits for a streaming reply to finish.
     update_peek_pending: bool,
+    /// The coding tools' usage, last read when the Usage page opened or Refresh was pressed.
+    usage: Option<usage::Snapshot>,
+    usage_loading: bool,
+    /// To-dos, reminders, notes, habits and focus.
+    companion: companion::State,
+    dictation: dictation::State,
+    /// What's playing and the volume, as Windows last reported.
+    now_playing: platform::NowPlaying,
+    /// The open notch's slides (Now, Music, Controls) and which panel is showing.
+    slides: slides::State,
+    /// Recent notifications and the icon tile each one gets (see `live::Notice`).
+    notices: Vec<(String, live::Notice)>,
+    /// "Hey bloop" listening.
+    wake: wake::State,
+    /// Reads the usage files; replaced in tests.
+    usage_reader: fn() -> usage::Snapshot,
     /// Starts the downloaded installer; replaced in tests.
     installer_launcher: fn(&std::path::Path) -> Result<(), String>,
     /// A newer release this copy can't install itself (Linux, not a writable AppImage).
@@ -418,7 +461,7 @@ impl Island {
     pub fn new(launch: Launch) -> (Self, Task<Message>) {
         let path = storage::data_path();
         let load_path = path.clone();
-        let state = Self {
+        let mut state = Self {
             config: Config::default(),
             draft_config: Config::default(),
             instructions_editor: text_editor::Content::new(),
@@ -481,6 +524,15 @@ impl Island {
             next_check: Instant::now() + Duration::from_secs(30),
             update_failures: 0,
             update_peek_pending: false,
+            usage: None,
+            usage_loading: false,
+            companion: companion::State::default(),
+            dictation: dictation::State::default(),
+            now_playing: platform::NowPlaying::default(),
+            notices: Vec::new(),
+            slides: slides::State::default(),
+            wake: wake::State::default(),
+            usage_reader: usage::read,
             installer_launcher: platform::launch_installer,
             release_page: None,
             can_self_update: platform::can_self_update,
@@ -512,6 +564,9 @@ impl Island {
             chatgpt_models: Vec::new(),
             system_light: platform::light_theme_system(),
         };
+        // The startup load counts as the companion's running operation (see its queue).
+        state.companion.running = true;
+        let companion_load = companion::load(state.db_path.clone());
         (
             state,
             Task::batch([
@@ -522,9 +577,10 @@ impl Island {
                             .await
                             .map_err(|e| e.to_string())?
                     },
-                    Message::Loaded,
+                    |result| Message::Loaded(Box::new(result)),
                 ),
                 Task::perform(chatgpt::status(), Message::ChatGptLoaded),
+                companion_load,
             ]),
         )
     }
@@ -719,6 +775,24 @@ impl Island {
                     Message::Recall(id, key == iced::keyboard::key::Named::ArrowUp),
                 ),
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key:
+                        iced::keyboard::Key::Named(
+                            key @ (iced::keyboard::key::Named::ArrowLeft
+                            | iced::keyboard::key::Named::ArrowRight),
+                        ),
+                    modifiers,
+                    ..
+                }) if status == iced::event::Status::Ignored && modifiers.is_empty() => {
+                    Some(Message::SlideKey(
+                        id,
+                        if key == iced::keyboard::key::Named::ArrowLeft {
+                            -1
+                        } else {
+                            1
+                        },
+                    ))
+                }
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Character(c),
                     modifiers,
                     ..
@@ -766,13 +840,20 @@ impl Island {
         if self.config.auto_update {
             events.push(iced::time::every(Duration::from_secs(15)).map(Message::UpdateTick));
         }
+        if self.clock_ticking() {
+            events.push(
+                iced::time::every(Duration::from_secs(1))
+                    .map(|_| Message::Slides(slides::Action::Clock)),
+            );
+        }
         if self.animating() {
             // Redraw-synced frames, only while the notch is moving.
             events.push(window::frames().map(Message::Frame));
         }
-        if self.needs_mascot_clock() {
+        let live = self.live_animating();
+        if live || self.needs_mascot_clock() {
             let blinking = self.blink_until.is_some_and(|until| self.now < until);
-            if self.mood().animated() || blinking {
+            if live || self.mood().animated() || blinking {
                 events.push(iced::time::every(Duration::from_millis(33)).map(Message::Tick));
             } else {
                 // At rest: one cheap wake-up every few seconds for a blink / nap check.
@@ -788,7 +869,14 @@ impl Island {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        if self.quitting && !matches!(message, Message::JobDone(_) | Message::Frame(_)) {
+        if self.quitting
+            && !matches!(
+                message,
+                Message::JobDone(_)
+                    | Message::Frame(_)
+                    | Message::Companion(companion::Action::Loaded(_))
+            )
+        {
             return Task::none();
         }
         if !matches!(
@@ -799,6 +887,7 @@ impl Island {
                 | Message::Scrolled(_)
                 | Message::WorkArea(..)
                 | Message::JobDone(_)
+                | Message::UsageLoaded(_)
                 | Message::Deadline(_)
                 | Message::FullscreenPoll
                 | Message::Focus(..)
@@ -809,7 +898,20 @@ impl Island {
         match message {
             Message::Window(id) => {
                 self.window = id;
-                return self.place_window(platform::Target::Current);
+                let place = self.place_window(platform::Target::Current);
+                // Debug builds: `BLOOP_DEBUG_SLIDE=<n>` opens slide n, for screenshots without
+                // driving the desktop.
+                #[cfg(debug_assertions)]
+                if let Some(slide) = std::env::var("BLOOP_DEBUG_SLIDE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
+                    self.slides.slide = slide.min(slides::SLIDES - 1);
+                    let open = self.present(Event::Shortcut);
+                    let panel = self.set_panel(slides::Panel::Slides);
+                    return Task::batch([place, open, panel]);
+                }
+                return place;
             }
             Message::NotchPrepared(id) => {
                 // Presence may have hidden the notch (a fullscreen app) while it was prepared.
@@ -819,6 +921,7 @@ impl Island {
             }
             Message::Tick(now) => {
                 self.now = now;
+                self.sample_level();
                 if self.reaction.is_some_and(|(_, _, until)| now >= until) {
                     self.reaction = None;
                 }
@@ -838,7 +941,7 @@ impl Island {
             }
             Message::Loaded(result) => {
                 self.loading = false;
-                match result {
+                match *result {
                     Ok(loaded) => {
                         self.config = loaded.config.clone();
                         self.draft_config = loaded.config;
@@ -903,6 +1006,17 @@ impl Island {
                 }
                 platform::Event::Toggle => return self.update(Message::Toggle),
                 platform::Event::Ask => return self.update(Message::AskClipboard),
+                platform::Event::Media(now) => {
+                    self.now_playing = now;
+                    // Music playing pauses "Hey bloop" (lyrics aren't requests).
+                    self.sync_wake_pause();
+                }
+                platform::Event::Dictate { prompt, pressed } => {
+                    return self.update(Message::Dictation(dictation::Action::Hotkey {
+                        prompt,
+                        pressed,
+                    }));
+                }
                 platform::Event::Settings => return self.update(Message::OpenWindow),
                 platform::Event::Quit => return self.update(Message::Quit),
                 platform::Event::Warning(error) => self.desktop_warning = error,
@@ -939,7 +1053,10 @@ impl Island {
             Message::Cursor(_, false) => return self.present(Event::CursorLeft),
             Message::Focus(_, true) => {}
             Message::Focus(_, false) => return self.present(Event::FocusLost),
-            Message::OpenWindow => return self.open_app_window(),
+            Message::OpenWindow => {
+                let day = self.refresh_companion_day();
+                return Task::batch([self.open_app_window(), day]);
+            }
             Message::CloseRequested(id) => {
                 if self.app_window == Some(id) {
                     self.app_window = None;
@@ -957,6 +1074,12 @@ impl Island {
                 }
             }
             Message::WindowClosed(id) => {
+                if self.dictation.bubble == Some(id) {
+                    self.dictation.bubble = None;
+                    self.dictation.bubble_shown = false;
+                    self.dictation.bubble_ready = false;
+                    return Task::none();
+                }
                 if self.app_window == Some(id) {
                     self.app_window = None;
                     self.recording = None;
@@ -979,7 +1102,9 @@ impl Island {
             }
             Message::Deadline(now) => return self.present_at(Event::Tick, now),
             Message::FullscreenPoll => {
-                return self.present(Event::Fullscreen(platform::fullscreen_active()));
+                let present = self.present(Event::Fullscreen(platform::fullscreen_active()));
+                // Also starts "Hey bloop" shortly after launch when it's switched on.
+                return Task::batch([present, self.sync_wake()]);
             }
             Message::PeekTest => {
                 // Close the panel first so the peek is visible on its own.
@@ -1044,6 +1169,14 @@ impl Island {
                     self.recall = None;
                 }
             }
+            Message::SlideKey(id, step) => {
+                if self.window == Some(id)
+                    && self.is_open()
+                    && self.slides.panel == slides::Panel::Slides
+                {
+                    return self.slides_action(slides::Action::Step(step));
+                }
+            }
             Message::Recall(id, up) => {
                 if self.window == Some(id) && self.recall(up) {
                     return widget::operation::move_cursor_to_end("prompt");
@@ -1060,6 +1193,17 @@ impl Island {
                     || (self.input.trim().is_empty() && self.attachment.is_none())
                 {
                     return Task::none();
+                }
+                if self.attachment.is_none() && !self.editing {
+                    let command = bloop::companion::parse_command(
+                        &self.input,
+                        model::unix_seconds(),
+                        platform::utc_offset_secs(),
+                    );
+                    if let Some(command) = command {
+                        self.input.clear();
+                        return self.run_command(command);
+                    }
                 }
                 let prompt = match &self.attachment {
                     Some((text, _)) => model::with_attachment(&self.input, text),
@@ -1129,7 +1273,7 @@ impl Island {
                         self.status = error;
                         self.finish_reveal();
                         self.react(Mood::Mad, 2.0);
-                        let failed = self.present(Event::Peek("Reply failed".into()));
+                        let failed = self.notify(live::Notice::Error, "Reply failed".into());
                         presence = Task::batch([presence, failed]);
                     }
                 }
@@ -1645,7 +1789,51 @@ impl Island {
                 if page != self.page {
                     self.recording = None;
                 }
+                let entering_usage = page == AppPage::Usage && page != self.page;
                 self.page = page;
+                if entering_usage {
+                    return self.update(Message::RefreshUsage);
+                }
+                return self.refresh_companion_day();
+            }
+            Message::Companion(action) => return self.companion_action(action),
+            Message::Dictation(action) => {
+                // Dictating pauses "Hey bloop"; a finished model download can start it.
+                let task = self.dictation_action(action);
+                return Task::batch([task, self.sync_wake()]);
+            }
+            Message::Wake(action) => return self.wake_action(action),
+            Message::Media(control) => return self.media_control(control),
+            Message::BubbleOpened(id) => return self.bubble_opened(id),
+            Message::Slides(action) => return self.slides_action(action),
+            Message::ShowDictationSetup => {
+                self.page = AppPage::Dictation;
+                let window = self.open_app_window();
+                self.page = AppPage::Dictation;
+                return window;
+            }
+            Message::RefreshUsage => {
+                if self.usage_loading {
+                    return Task::none();
+                }
+                self.usage_loading = true;
+                let read = self.usage_reader;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(read).await.unwrap_or_else(|e| {
+                            usage::Snapshot {
+                                codex: Err(e.to_string()),
+                                claude: Err(e.to_string()),
+                                taken_at: std::time::SystemTime::now(),
+                            }
+                        })
+                    },
+                    |snapshot| Message::UsageLoaded(Box::new(snapshot)),
+                );
+            }
+            Message::UsageLoaded(snapshot) => {
+                self.usage_loading = false;
+                self.usage = Some(*snapshot);
             }
             Message::SetTheme(theme) => return self.apply_live(|c| c.theme = theme),
             Message::SetContext(context) => return self.apply_live(|c| c.context = context),
@@ -1851,6 +2039,10 @@ impl Island {
         if let Some(controller) = &self.controller {
             controller.shortcut(self.config.shortcut.clone());
             controller.ask_shortcut(self.config.ask_shortcut.trim().to_owned());
+            controller.dictate_shortcuts(
+                self.config.dictation_shortcut.trim().to_owned(),
+                self.config.dictate_prompt_shortcut.trim().to_owned(),
+            );
         }
     }
 
@@ -2095,15 +2287,31 @@ impl Island {
         } else {
             platform::Target::Current
         };
+        // The pill's click opens the slides; the shortcut, "Hey bloop" and the rest the chat.
+        let panel = match (&event, state_before) {
+            (Event::Click, State::Hover) => self.panel_for_click(true),
+            (Event::Click, _) => self.panel_for_click(false),
+            _ => slides::Panel::Chat,
+        };
         self.presence.on(event, now);
         let (state, shape) = (self.presence.state(), self.presence.shape());
+        if state == State::Open && state_before != State::Open {
+            self.slides.panel = panel;
+        }
         let mut tasks = Vec::new();
+        if state == State::Open && state_before != State::Open {
+            // The Now slide's weather, if it is stale.
+            tasks.push(self.refresh_weather());
+        }
         if state == State::Hover && state_before != State::Hover {
             self.react(Mood::Perk, 0.6);
         }
         if state == State::Open && state_before != State::Open {
             // "Follow Windows" picks up a theme switch the next time the panel opens.
             self.system_light = platform::light_theme_system();
+            if let Some(controller) = &self.controller {
+                controller.media(platform::MediaControl::Refresh);
+            }
         }
         if shape != shape_before {
             if shape_before == Shape::Sliver {
@@ -2151,6 +2359,10 @@ impl Island {
         let (w, h) = match shape {
             Shape::Sliver => NotchWidth::SLIVER,
             Shape::Compact => self.config.notch_width.compact(),
+            Shape::Expanded if self.slides.panel == slides::Panel::Slides => {
+                let (w, _) = self.config.notch_width.compact();
+                (w + slides::EXTRA_WIDTH, slides::HEIGHT)
+            }
             Shape::Expanded => {
                 let (w, h) = self.config.notch_width.panel();
                 (w, panel_height(h, self.work_height))
@@ -2220,6 +2432,9 @@ impl Island {
             && self.desktop_warning.is_empty();
         match &self.update_state {
             UpdateState::Ready(version, _) if quiet => format!("Update {version} ready"),
+            _ if quiet && matches!(self.mood(), Mood::Idle | Mood::Perk) => self
+                .playing_line()
+                .unwrap_or_else(|| self.status_line().to_owned()),
             _ => self.status_line().to_owned(),
         }
     }
@@ -2291,7 +2506,7 @@ impl Island {
         }
         self.update_peek_pending = false;
         match self.ready_text() {
-            Some(text) => self.present(Event::Peek(text)),
+            Some(text) => self.notify(live::Notice::Update, text),
             None => Task::none(),
         }
     }
@@ -2560,6 +2775,9 @@ impl Island {
         if self.app_window == Some(id) {
             return self.app_view();
         }
+        if self.dictation.bubble == Some(id) {
+            return self.overlay_view();
+        }
         self.notch_view()
     }
 
@@ -2570,6 +2788,7 @@ impl Island {
         let rect = self.notch_rect();
         let content: Element<'_, Message> = match shape {
             Shape::Sliver => Space::new().into(),
+            Shape::Expanded if self.slides.panel == slides::Panel::Slides => self.slides_content(),
             Shape::Expanded => self.panel_content(),
             Shape::Compact => self.pill_content(),
         };
@@ -2646,13 +2865,24 @@ impl Island {
                 "Settings",
                 Message::OpenWindow,
             ))
+            .push(self.icon_button(
+                Icon::PanelTop,
+                "Home",
+                "Time, music and controls",
+                Message::Slides(slides::Action::OpenSlides),
+            ))
             .push(self.icon_button(Icon::ChevronUp, "Hide", "Hide", Message::Toggle));
         let separator = container(Space::new())
             .width(Length::Fill)
             .height(1)
             .style(style::separator(t));
-        column![header, separator, self.chat_view()]
-            .spacing(14)
+        let mut panel = column![header].spacing(14);
+        if let Some(media) = self.media_row() {
+            panel = panel.push(media);
+        }
+        panel
+            .push(separator)
+            .push(self.chat_view())
             .padding(Padding {
                 top: 10.0,
                 bottom: 18.0,
@@ -2667,6 +2897,20 @@ impl Island {
     /// wrapping past the pill's bottom.
     fn pill_content(&self) -> Element<'_, Message> {
         let t = self.tokens();
+        if let Some(live) = self.live_pill() {
+            return button(live)
+                .on_press(Message::OpenClick)
+                .style(style::btn(t, Variant::Bare))
+                .padding(Padding {
+                    top: 3.0,
+                    bottom: 7.0,
+                    left: SHOULDER + 10.0,
+                    right: SHOULDER + 16.0,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
         let status = self.pill_status();
         let wordmark = self.presence.message().is_none();
         let chars = pill_chars(self.size_for(Shape::Compact).width, wordmark);
@@ -2950,6 +3194,16 @@ impl Island {
                 Message::AskClipboard,
             ));
         }
+        let (mic_word, mic_tip) = match self.dictation.phase {
+            dictation::Phase::Listening => ("Stop", "Finish dictating"),
+            _ => ("Dictate", "Dictate into the prompt"),
+        };
+        footer = footer.push(self.small_button(
+            Icon::Mic,
+            mic_word,
+            mic_tip,
+            Message::Dictation(dictation::Action::MicButton),
+        ));
         footer = footer.push(self.small_button(
             Icon::MessagesSquare,
             "All chats",
@@ -3106,6 +3360,17 @@ impl Island {
         tip: &'a str,
         message: Message,
     ) -> Element<'a, Message> {
+        self.small_button_maybe(icon, word, tip, Some(message))
+    }
+
+    /// `small_button`, disabled when `message` is `None`.
+    fn small_button_maybe<'a>(
+        &self,
+        icon: Icon,
+        word: &'a str,
+        tip: &'a str,
+        message: Option<Message>,
+    ) -> Element<'a, Message> {
         let t = self.tokens();
         let label = if self.icons_ready {
             text(icon.codepoint().to_string())
@@ -3117,7 +3382,7 @@ impl Island {
         let button = button(label.color(t.muted_foreground))
             .padding(if self.icons_ready { [3, 6] } else { [2, 8] })
             .style(style::btn(t, Variant::Ghost))
-            .on_press(message);
+            .on_press_maybe(message);
         self.tip(button, tip)
     }
 
@@ -3395,14 +3660,330 @@ mod tests {
     use bloop::onboarding::{Choice, Step};
     use bloop::update::{Release, Version};
 
+    fn loaded_msg(result: Result<storage::Loaded, String>) -> Message {
+        Message::Loaded(Box::new(result))
+    }
+
     fn ready() -> Island {
         let (mut app, _) = Island::new(Launch::Manual);
         app.window = Some(window::Id::unique());
         app.loading = false;
+        // The startup companion load has finished too.
+        app.companion.running = false;
         app.storage_disabled = true;
         // Tests don't run as an AppImage; behave like a copy that can install updates.
         app.can_self_update = || true;
         app
+    }
+
+    fn hover(app: &mut Island) {
+        let _ = app.present(Event::CursorEntered);
+        let _ = app.present_at(Event::Tick, Instant::now() + Duration::from_secs(1));
+        assert_eq!(app.presence.state(), State::Hover);
+    }
+
+    #[test]
+    fn the_pill_opens_the_slides_and_the_shortcut_opens_the_chat() {
+        let mut app = ready();
+        hover(&mut app);
+        let _ = app.update(Message::OpenClick);
+        assert!(app.is_open());
+        assert_eq!(app.slides.panel, slides::Panel::Slides);
+        let slides = app.size_for(Shape::Expanded);
+        assert!(
+            slides.height < 260.0,
+            "the slides panel is compact: {slides:?}"
+        );
+        let _ = app.update(Message::Slides(slides::Action::OpenChat));
+        assert_eq!(app.slides.panel, slides::Panel::Chat);
+        assert!(app.size_for(Shape::Expanded).height > slides.height);
+        let _ = app.update(Message::Toggle);
+        assert!(!app.is_open());
+        // The shortcut (and "Hey bloop", which uses it) goes straight to the chat.
+        let _ = app.update(Message::Toggle);
+        assert!(app.is_open());
+        assert_eq!(app.slides.panel, slides::Panel::Chat);
+    }
+
+    #[test]
+    fn clicking_a_peek_opens_what_it_is_about() {
+        let mut app = ready();
+        let _ = app.notify(live::Notice::Reminder, "Reminder: stretch".into());
+        let _ = app.update(Message::OpenClick);
+        assert_eq!(app.slides.panel, slides::Panel::Slides);
+        let _ = app.update(Message::Toggle);
+        let _ = app.notify(live::Notice::Error, "Reply failed".into());
+        let _ = app.update(Message::OpenClick);
+        assert!(app.is_open());
+        assert_eq!(app.slides.panel, slides::Panel::Chat);
+    }
+
+    #[test]
+    fn slides_wrap_and_only_the_now_slide_ticks_or_fetches_weather() {
+        let mut app = ready();
+        hover(&mut app);
+        let _ = app.update(Message::OpenClick);
+        assert!(app.clock_ticking());
+        // Weather is off by default: nothing is fetched.
+        assert!(!app.slides.weather_busy);
+        let _ = app.update(Message::SlideKey(app.window.unwrap(), -1));
+        assert_eq!(app.slides.slide, slides::SLIDES - 1);
+        assert!(!app.clock_ticking());
+        let _ = app.update(Message::Slides(slides::Action::Step(1)));
+        assert_eq!(app.slides.slide, 0);
+        // On, with a place: opening the Now slide asks once, then the reading stays fresh.
+        app.config.weather = true;
+        app.config.weather_place = Some(bloop::weather::Place {
+            latitude: 48.2,
+            longitude: 16.4,
+            city: "Vienna".into(),
+        });
+        let _ = app.update(Message::Slides(slides::Action::Show(1)));
+        assert!(!app.slides.weather_busy, "not on the Now slide");
+        let _ = app.update(Message::Slides(slides::Action::Show(0)));
+        assert!(app.slides.weather_busy);
+        let reading = bloop::weather::Weather {
+            temperature: 4.0,
+            code: 3,
+            day: true,
+        };
+        let _ = app.update(Message::Slides(slides::Action::Weather(Ok(reading))));
+        assert!(!app.slides.weather_busy);
+        let _ = app.update(Message::Slides(slides::Action::Show(0)));
+        assert!(
+            !app.slides.weather_busy,
+            "a fresh reading isn't fetched again"
+        );
+        // Closed: no clock.
+        let _ = app.update(Message::Toggle);
+        assert!(!app.clock_ticking());
+    }
+
+    #[test]
+    fn a_new_day_reloads_habits_before_they_are_shown_or_ticked() {
+        let mut app = ready();
+        let today =
+            bloop::companion::day_start(bloop::model::unix_seconds(), platform::utc_offset_secs());
+        app.companion.loaded_day = Some(today);
+        let _ = app.update(Message::ShowPage(AppPage::Today));
+        assert_eq!(app.companion.loaded_day, Some(today), "same day: no reload");
+        // Left running overnight: opening a page asks for today's data.
+        app.companion.loaded_day = Some(today - 86_400);
+        let _ = app.update(Message::ShowPage(AppPage::Today));
+        assert_eq!(app.companion.loaded_day, None, "reload requested");
+        // A tick on yesterday's data reloads instead of recording today.
+        app.companion.loaded_day = Some(today - 86_400);
+        let _ = app.update(Message::Companion(companion::Action::Apply(
+            bloop::companion::Change::ToggleHabit(1),
+        )));
+        let _ = app.update(Message::Companion(companion::Action::Loaded(Ok(
+            Default::default(),
+        ))));
+        assert_eq!(app.companion.loaded_day, Some(today));
+    }
+
+    #[test]
+    fn dictation_from_the_controls_slide_lands_in_the_visible_chat() {
+        let mut app = ready();
+        hover(&mut app);
+        let _ = app.update(Message::OpenClick);
+        assert_eq!(app.slides.panel, slides::Panel::Slides);
+        app.dictation.prompt = true;
+        app.dictation.phase = dictation::Phase::Transcribing;
+        let _ = app.update(Message::Dictation(dictation::Action::Transcribed(Ok(
+            "hello there".into(),
+        ))));
+        assert_eq!(app.input, "hello there");
+        assert_eq!(app.slides.panel, slides::Panel::Chat);
+    }
+
+    #[test]
+    fn turning_weather_back_on_fetches_with_the_saved_place() {
+        let mut app = ready();
+        hover(&mut app);
+        let _ = app.update(Message::OpenClick);
+        app.config.weather_place = Some(bloop::weather::Place {
+            latitude: 1.0,
+            longitude: 2.0,
+            city: String::new(),
+        });
+        let _ = app.update(Message::Slides(slides::Action::SetWeather(true)));
+        assert!(
+            app.slides.weather_busy,
+            "fetches without asking for the place again"
+        );
+    }
+
+    #[test]
+    fn companion_changes_run_one_at_a_time_in_order() {
+        let mut app = ready();
+        let loaded = || Message::Companion(companion::Action::Loaded(Ok(Default::default())));
+        assert!(!app.companion.running);
+        for name in ["walk", "read"] {
+            let _ = app.update(Message::Companion(companion::Action::Apply(
+                bloop::companion::Change::AddHabit(name.into()),
+            )));
+        }
+        assert!(app.companion.running);
+        // The first result starts the queued second change instead of racing it.
+        let _ = app.update(loaded());
+        assert!(
+            app.companion.running,
+            "the second change runs after the first"
+        );
+        let _ = app.update(loaded());
+        assert!(!app.companion.running);
+    }
+
+    #[test]
+    fn quitting_waits_for_queued_companion_changes() {
+        let mut app = ready();
+        let loaded = || Message::Companion(companion::Action::Loaded(Ok(Default::default())));
+        let _ = app.update(loaded());
+        for name in ["walk", "read"] {
+            let _ = app.update(Message::Companion(companion::Action::Apply(
+                bloop::companion::Change::AddHabit(name.into()),
+            )));
+        }
+        let _ = app.update(Message::Quit);
+        assert!(app.quitting);
+        assert!(!app.idle_storage(), "companion changes still pending");
+        // Their results are still handled while quitting, and run the rest of the queue.
+        let _ = app.update(loaded());
+        assert!(app.companion.running, "the queued change runs before exit");
+        let _ = app.update(loaded());
+        assert!(app.idle_storage());
+    }
+
+    #[test]
+    fn a_rejected_note_keeps_its_draft() {
+        let mut app = ready();
+        let long = "x".repeat(bloop::companion::MAX_TEXT + 1);
+        app.companion.note_input = long.clone();
+        let _ = app.update(Message::Companion(companion::Action::AddNote));
+        assert_eq!(app.companion.note_input, long);
+        assert!(!app.companion.error.is_empty());
+        assert!(!app.companion.running, "nothing was sent");
+    }
+
+    #[test]
+    fn a_deferred_update_resumes_when_companion_work_finishes() {
+        let mut app = ready();
+        let _ = app.update(Message::Companion(companion::Action::Apply(
+            bloop::companion::Change::AddHabit("walk".into()),
+        )));
+        app.install_after_save = true;
+        let _ = app.update(Message::Companion(companion::Action::Loaded(Ok(
+            Default::default(),
+        ))));
+        assert!(!app.install_after_save, "the install was picked up again");
+    }
+
+    #[test]
+    fn weather_without_a_place_retries_the_lookup_on_the_now_slide() {
+        let mut app = ready();
+        app.config.weather = true;
+        hover(&mut app);
+        let _ = app.update(Message::OpenClick);
+        assert!(app.slides.weather_busy, "looks the place up again");
+        let _ = app.update(Message::Slides(slides::Action::Located(Err(
+            "offline".into()
+        ))));
+        let _ = app.update(Message::Slides(slides::Action::Show(0)));
+        assert!(
+            !app.slides.weather_busy,
+            "after a failure it waits for Try again"
+        );
+    }
+
+    #[test]
+    fn notifications_keep_their_icon_and_plain_peeks_stay_plain() {
+        let mut app = ready();
+        let _ = app.notify(live::Notice::Reminder, "Reminder: stretch".into());
+        assert_eq!(app.presence.message(), Some("Reminder: stretch"));
+        assert_eq!(app.notice_for("Reminder: stretch"), live::Notice::Reminder);
+        assert!(
+            app.live_pill().is_some(),
+            "a tagged notice gets the icon pill"
+        );
+        assert_eq!(app.notice_for("All done"), live::Notice::Done);
+        assert_eq!(app.notice_for("I'm up here!"), live::Notice::Plain);
+        // Only a handful are remembered.
+        for i in 0..20 {
+            let _ = app.notify(live::Notice::Done, format!("note {i}"));
+        }
+        assert!(app.notices.len() <= 6);
+        assert_eq!(app.notice_for("Reminder: stretch"), live::Notice::Plain);
+    }
+
+    #[test]
+    fn live_activities_tick_only_while_something_is_live() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        assert!(!app.live_animating(), "idle sliver draws nothing");
+        app.now_playing.track = Some(platform::Track {
+            title: "Song".into(),
+            playing: true,
+            ..Default::default()
+        });
+        assert!(!app.live_animating(), "the sliver never animates");
+        let _ = app.present(Event::CursorEntered);
+        let _ = app.present_at(Event::Tick, Instant::now() + Duration::from_secs(1));
+        assert_eq!(app.presence.shape(), Shape::Compact);
+        assert!(app.live_animating(), "equalizer on the hover pill");
+        assert!(app.live_pill().is_some());
+        app.now_playing.track.as_mut().unwrap().playing = false;
+        assert!(!app.live_animating(), "paused music is still");
+        app.dictation.phase = dictation::Phase::Listening;
+        assert!(app.live_animating());
+        assert!(app.live_pill().is_some(), "dictation takes over the pill");
+        app.config.reduce_motion = ReduceMotion::On;
+        app.dictation.phase = dictation::Phase::Transcribing;
+        assert!(!app.live_animating(), "reduce motion keeps the dots still");
+    }
+
+    #[test]
+    fn dictation_bubble_waits_for_its_window_on_first_use() {
+        let mut app = ready();
+        app.dictation.phase = dictation::Phase::Starting;
+        let _ = app.update(Message::Dictation(dictation::Action::Started(Ok(()))));
+        let id = app
+            .dictation
+            .bubble
+            .expect("the bubble window is being made");
+        // Another action before the window exists must not mark it shown.
+        let _ = app.update(Message::Dictation(dictation::Action::Hotkey {
+            prompt: true,
+            pressed: true,
+        }));
+        assert!(!app.dictation.bubble_shown);
+        let _ = app.update(Message::BubbleOpened(id));
+        assert!(app.dictation.bubble_shown, "shown once its window exists");
+    }
+
+    #[test]
+    fn dictation_bubble_shows_only_when_typing_into_another_app() {
+        let mut app = ready();
+        let bubble = window::Id::unique();
+        app.dictation.bubble = Some(bubble);
+        app.dictation.bubble_ready = true;
+        // Dictating into the prompt: the notch is already open, so no bubble.
+        app.dictation.prompt = true;
+        let _ = app.update(Message::Dictation(dictation::Action::Started(Ok(()))));
+        assert!(!app.dictation.bubble_shown);
+        // Into the app in front: shown while listening and transcribing.
+        app.dictation.phase = dictation::Phase::Starting;
+        app.dictation.prompt = false;
+        let _ = app.update(Message::Dictation(dictation::Action::Started(Ok(()))));
+        assert!(app.dictation.bubble_shown);
+        assert_eq!(app.view(bubble).as_widget().size().width, Length::Fill);
+        app.dictation.phase = dictation::Phase::Transcribing;
+        let _ = app.update(Message::Dictation(dictation::Action::Transcribed(Ok(
+            String::new(),
+        ))));
+        assert!(!app.dictation.bubble_shown, "hidden once the words are in");
+        let _ = app.update(Message::WindowClosed(bubble));
+        assert_eq!(app.dictation.bubble, None);
     }
 
     #[test]
@@ -4199,7 +4780,7 @@ mod tests {
     }
 
     fn loaded(config: Config) -> Message {
-        Message::Loaded(Ok(storage::Loaded {
+        loaded_msg(Ok(storage::Loaded {
             config,
             ..Default::default()
         }))
@@ -4209,7 +4790,7 @@ mod tests {
     fn damaged_history_notice_does_not_become_a_quit_warning() {
         let mut app = ready();
         let warning = "Could not open the newest saved conversation.";
-        let _ = app.update(Message::Loaded(Ok(storage::Loaded {
+        let _ = app.update(loaded_msg(Ok(storage::Loaded {
             warning: Some(warning.into()),
             ..Default::default()
         })));
@@ -4712,7 +5293,7 @@ mod tests {
             onboarded: true,
             ..Config::default()
         };
-        let _ = app.update(Message::Loaded(Ok(storage::Loaded {
+        let _ = app.update(loaded_msg(Ok(storage::Loaded {
             config,
             ..Default::default()
         })));
@@ -5087,6 +5668,278 @@ mod tests {
         // Escape in the notch no longer walks back through settings pages.
         let _ = app.update(Message::Escape(app.window.unwrap()));
         assert_eq!(app.page, AppPage::Appearance);
+    }
+
+    #[test]
+    fn notch_commands_run_locally_instead_of_sending() {
+        let mut app = ready();
+        let _ = app.update(Message::OpenClick);
+        app.input = "remind me in 20 minutes to check the oven".into();
+        let _ = app.update(Message::Send);
+        assert!(
+            app.request.is_none(),
+            "a quick command never reaches the model"
+        );
+        assert!(app.input.is_empty());
+        assert!(app.status.starts_with("Reminder set for"), "{}", app.status);
+        app.input = "todo buy milk".into();
+        let _ = app.update(Message::Send);
+        assert_eq!(app.status, "Added to your to-dos");
+        // Ordinary questions still go to the model.
+        app.input = "remind me what a monad is".into();
+        let _ = app.update(Message::Send);
+        assert!(app.request.is_some());
+    }
+
+    #[test]
+    fn due_reminders_peek_once_and_stale_timers_do_nothing() {
+        use bloop::companion::{Data, Task as Todo};
+        let mut app = ready();
+        let due = model::unix_seconds() - 5;
+        let _ = app.update(Message::Companion(companion::Action::Loaded(Ok(Data {
+            tasks: vec![Todo {
+                id: 1,
+                text: "Stretch".into(),
+                due: Some(due),
+                done: false,
+                fired: false,
+            }],
+            ..Data::default()
+        }))));
+        assert_eq!(app.presence.state(), State::Peek);
+        assert_eq!(app.companion.notice, "Reminder: Stretch");
+        // A timer from before the reminder fired is ignored.
+        app.companion.notice.clear();
+        let _ = app.update(Message::Companion(companion::Action::ReminderTimer(0)));
+        assert!(app.companion.notice.is_empty());
+    }
+
+    #[test]
+    fn focus_runs_and_can_stop() {
+        let mut app = ready();
+        let _ = app.update(Message::Companion(companion::Action::StartFocus(25 * 60)));
+        assert!(app.companion.focus_until.is_some());
+        assert_eq!(app.presence.state(), State::Peek);
+        let _ = app.update(Message::Companion(companion::Action::StopFocus));
+        assert!(app.companion.focus_until.is_none());
+        for page in [AppPage::Today, AppPage::Tasks, AppPage::Notes] {
+            let _ = app.update(Message::ShowPage(page));
+            let _ = app.dashboard_view();
+        }
+    }
+
+    #[test]
+    fn dictation_hold_and_toggle_flows() {
+        use dictation::{Action, Phase};
+        let mut app = ready();
+        let hotkey = |prompt, pressed| Message::Dictation(Action::Hotkey { prompt, pressed });
+        // Hold to talk: release while listening starts transcribing and pins a peek.
+        app.config.dictation_hold = true;
+        app.dictation.phase = Phase::Listening;
+        app.dictation.prompt = false;
+        let _ = app.update(hotkey(true, false));
+        assert_eq!(
+            app.dictation.phase,
+            Phase::Listening,
+            "the other shortcut's release is ignored"
+        );
+        let _ = app.update(hotkey(false, false));
+        assert_eq!(app.dictation.phase, Phase::Transcribing);
+        assert_eq!(app.presence.state(), State::Peek);
+        // Into the prompt: text lands in the input and the notch opens.
+        app.dictation.prompt = true;
+        app.input = "Hi".into();
+        let _ = app.update(Message::Dictation(Action::Transcribed(Ok("there".into()))));
+        assert_eq!(app.dictation.phase, Phase::Idle);
+        assert_eq!(app.input, "Hi there");
+        assert!(app.is_open());
+        // Toggle: a release does nothing, the next press finishes.
+        app.config.dictation_hold = false;
+        app.dictation.phase = Phase::Listening;
+        let _ = app.update(hotkey(true, false));
+        assert_eq!(app.dictation.phase, Phase::Listening);
+        let _ = app.update(hotkey(true, true));
+        assert_eq!(app.dictation.phase, Phase::Transcribing);
+        // A release that beat the microphone finishes as soon as it opens.
+        app.config.dictation_hold = true;
+        app.dictation.phase = Phase::Starting;
+        let _ = app.update(hotkey(true, false));
+        assert!(app.dictation.stop_requested);
+        let _ = app.update(Message::Dictation(Action::Started(Ok(()))));
+        assert_eq!(app.dictation.phase, Phase::Transcribing);
+        // Typing that couldn't happen falls back to the clipboard.
+        let _ = app.update(Message::Dictation(Action::Typed(
+            Err("You switched windows, so bloop didn't type it.".into()),
+            "words".into(),
+        )));
+        assert!(app.dictation.error.ends_with("Copied it instead."));
+    }
+
+    #[test]
+    fn dictation_settings_validate_and_render() {
+        use dictation::Action;
+        let mut app = ready();
+        let _ = app.update(Message::ShowPage(AppPage::Dictation));
+        let _ = app.dashboard_view();
+        let _ = app.update(Message::Dictation(Action::TypingShortcut(
+            "Ctrl+Alt+D".into(),
+        )));
+        let _ = app.update(Message::Dictation(Action::PromptShortcut(
+            "Ctrl+Alt+D".into(),
+        )));
+        let _ = app.update(Message::Dictation(Action::SaveShortcuts));
+        assert_eq!(app.dictation.error, "Use two different shortcuts.");
+        assert!(app.config.dictation_shortcut.is_empty());
+        let _ = app.update(Message::Dictation(Action::PromptShortcut(
+            "Ctrl+Alt+Shift+D".into(),
+        )));
+        let _ = app.update(Message::Dictation(Action::TypingShortcut(
+            "Ctrl+Alt+D".into(),
+        )));
+        let _ = app.update(Message::Dictation(Action::SaveShortcuts));
+        assert_eq!(app.config.dictation_shortcut, "Ctrl+Alt+D");
+        assert_eq!(app.config.dictate_prompt_shortcut, "Ctrl+Alt+Shift+D");
+        let _ = app.dashboard_view();
+    }
+
+    #[cfg(feature = "dictation")]
+    #[test]
+    fn mic_button_without_a_model_opens_the_dictation_page() {
+        let mut app = ready();
+        app.db_path = Some(
+            std::env::temp_dir()
+                .join("bloop-no-model")
+                .join("bloop.sqlite3"),
+        );
+        let _ = app.update(Message::Dictation(dictation::Action::MicButton));
+        assert_eq!(app.page, AppPage::Dictation);
+        assert_eq!(app.dictation.phase, dictation::Phase::Idle);
+        assert!(!app.dictation.notice.is_empty());
+    }
+
+    #[cfg(not(feature = "dictation"))]
+    #[test]
+    fn a_build_without_dictation_says_so() {
+        let mut app = ready();
+        let _ = app.update(Message::Dictation(dictation::Action::Hotkey {
+            prompt: false,
+            pressed: true,
+        }));
+        assert_eq!(app.dictation.phase, dictation::Phase::Idle);
+        assert_eq!(app.presence.state(), State::Peek);
+    }
+
+    #[test]
+    fn media_row_pill_and_controls() {
+        let mut app = ready();
+        assert!(app.media_row().is_none(), "nothing reported, nothing shown");
+        let _ = app.update(Message::Platform(platform::Event::Media(
+            platform::NowPlaying {
+                track: Some(platform::Track {
+                    title: "Song".into(),
+                    artist: "Band".into(),
+                    playing: true,
+                    can_previous: true,
+                    can_next: true,
+                    can_toggle: true,
+                }),
+                volume: Some((0.5, false)),
+            },
+        )));
+        assert!(app.media_row().is_some());
+        assert_eq!(app.pill_status(), "♪ Song · Band");
+        let _ = app.update(Message::Media(platform::MediaControl::SetVolume(0.2)));
+        let _ = app.update(Message::Media(platform::MediaControl::ToggleMute));
+        assert_eq!(app.now_playing.volume, Some((0.2, true)));
+        let _ = app.update(Message::OpenClick);
+        let _ = app.view(app.window.unwrap());
+        // A paused track doesn't take over the pill.
+        app.now_playing.track.as_mut().unwrap().playing = false;
+        assert_ne!(app.pill_status(), "♪ Song · Band");
+    }
+
+    #[test]
+    fn wake_requests_never_send_by_themselves() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        let wake = |e| Message::Wake(Action::Event(e));
+        let _ = app.update(wake(WakeEvent::Woke));
+        assert_eq!(app.presence.state(), State::Peek, "listening is shown");
+        // A quick command runs locally.
+        let _ = app.update(wake(WakeEvent::Request(
+            "remind me in 5 minutes to stretch".into(),
+        )));
+        assert!(app.status.starts_with("Reminder set for"), "{}", app.status);
+        assert!(app.request.is_none());
+        // Anything else waits in the prompt.
+        app.input = "my draft".into();
+        let _ = app.update(wake(WakeEvent::Request("what's a monad".into())));
+        assert_eq!(app.input, "my draft what's a monad", "a draft is kept");
+        assert!(app.is_open());
+        assert!(
+            app.request.is_none(),
+            "a wake request is never sent without Enter"
+        );
+        let _ = app.update(wake(WakeEvent::Error("No microphone found".into())));
+        assert_eq!(app.wake.error, "No microphone found");
+    }
+
+    #[test]
+    fn wake_toggle_without_a_model_explains_and_does_not_listen() {
+        let mut app = ready();
+        app.db_path = Some(
+            std::env::temp_dir()
+                .join("bloop-no-model")
+                .join("bloop.sqlite3"),
+        );
+        let _ = app.update(Message::Wake(wake::Action::Toggle(true)));
+        assert!(app.config.wake_word);
+        assert!(
+            app.dictation.notice.contains("Fast model"),
+            "{}",
+            app.dictation.notice
+        );
+        let _ = app.update(Message::ShowPage(AppPage::Dictation));
+        let _ = app.dashboard_view();
+    }
+
+    fn fake_usage() -> usage::Snapshot {
+        usage::Snapshot {
+            codex: Ok(Some(usage::CodexLimits {
+                plan: Some("plus".into()),
+                primary: Some(usage::Window {
+                    used_percent: 95.0,
+                    window_minutes: 300,
+                    resets_at: Some(i64::MAX),
+                }),
+                secondary: None,
+                seen_at: None,
+            })),
+            claude: Err("Couldn't read".into()),
+            taken_at: std::time::SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn usage_page_reads_once_on_entry_and_renders_results() {
+        let mut app = ready();
+        app.usage_reader = fake_usage;
+        let _ = app.update(Message::OpenWindow);
+        let _ = app.update(Message::ShowPage(AppPage::Usage));
+        assert!(app.usage_loading, "opening the page starts a read");
+        // Refresh while a read is running doesn't start another.
+        let _ = app.update(Message::RefreshUsage);
+        assert!(app.usage_loading);
+        let _ = app.dashboard_view();
+        let _ = app.update(Message::UsageLoaded(Box::new(fake_usage())));
+        assert!(!app.usage_loading);
+        assert!(matches!(&app.usage, Some(s) if s.claude.is_err()));
+        let _ = app.dashboard_view();
+        // Staying on the page doesn't re-read; Refresh does.
+        let _ = app.update(Message::ShowPage(AppPage::Usage));
+        assert!(!app.usage_loading);
+        let _ = app.update(Message::RefreshUsage);
+        assert!(app.usage_loading);
     }
 
     #[test]
@@ -5470,7 +6323,7 @@ mod tests {
     }
 
     fn loaded_onboarded() -> Message {
-        Message::Loaded(Ok(storage::Loaded {
+        loaded_msg(Ok(storage::Loaded {
             config: Config {
                 onboarded: true,
                 ..Config::default()

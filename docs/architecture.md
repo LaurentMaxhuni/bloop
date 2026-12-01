@@ -415,3 +415,186 @@ the full canvas, so moving from a short monitor to a tall one gives the full pan
 without a second placement, and the work-area report arrives in the same task that
 moved the window, so there is no extra resize mid-animation. Only Windows reports a
 height for now; Linux returns `None` and keeps its behaviour.
+
+
+## Coding-tool usage page (2026-11-29)
+
+The Usage page shows how much of their plans the user's coding tools have used. The numbers
+come from files those tools already write, not from bloop's own chats and not from the network:
+
+- **Codex** writes `token_count` events carrying `rate_limits` (`primary`/`secondary` with
+  `used_percent`, `window_minutes`, `resets_at`, plus `plan_type`) into
+  `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`. `usage::codex_limits` reads the last MiB of
+  the newest files (up to 20) and takes the last such event, so a new session that hasn't
+  reported yet falls back to the previous one. Only the `codex` limit id is read (another id,
+`premium`, appears with empty windows), and an unreadable file is skipped. A window whose `resets_at` has passed reads as 0 %.
+- **Claude Code** writes each reply's `message.usage` into `$CLAUDE_CONFIG_DIR/projects/**/*.jsonl`
+  (subagent transcripts included). It stores no limit percentage, so bloop sums tokens over the
+  last 5 hours and 7 days, de-duplicating by `(message.id, requestId)` because one reply is logged
+  on several lines. Files untouched for a week are skipped. Anthropic's usage endpoint would give
+  a percent but needs the user's Claude credentials and a network call, which the no-background-
+  network rule rules out.
+
+Reading happens on a blocking worker when the page opens and when Refresh is pressed: no timer,
+no file watcher, no new dependency (timestamps are parsed by hand rather than pulling in a date
+crate). Only numeric fields are deserialized; transcript text is never kept or written to SQLite.
+A full read of this machine's files took about 0.3 s in a release build.
+
+
+## Companion: reminders, to-dos, notes, habits, focus (2026-11-29)
+
+`bloop::companion` (library, no GUI or OS calls) owns four new tables in the existing SQLite file:
+`tasks` (a to-do; with `due` it is a reminder, `fired` once shown), `notes`, `habits` and
+`habit_days` (local day numbers, cascade on habit delete). Callers pass unix time and the local
+UTC offset (`platform::utc_offset_secs`: `GetTimeZoneInformation` on Windows, `localtime_r` on
+Linux), so parsing and day boundaries are tested with fixed clocks and no date crate is added.
+
+Notch quick commands are parsed locally before a prompt is sent (`parse_command`). They never
+reach a model, which keeps the "the model is never allowed tools" rule intact: the user's own
+typed command is the action, not model output. The grammar is deliberately small and anything
+ending in `?` is chat, so ordinary questions aren't swallowed.
+
+Reminders are event-driven: after each load the UI sleeps until the earliest unfired reminder,
+capped at 15 minutes so a PC that slept through the due time fires soon after waking (tokio's
+timer doesn't count suspended time). A generation counter drops stale sleeps. Due reminders are
+marked fired before the reload, so one can't be shown twice; reminders that came due while bloop
+was closed fire at the next start. Delivery is a normal peek, so the existing fullscreen and
+presentation hiding applies (confirmed as wanted). The focus timer is the same kind of sleep and
+only peeks; it does not close apps or block sites (that would be a destructive action needing
+approval each time).
+
+
+## Dictation (2026-11-29)
+
+Speech to text runs on the user's computer with whisper.cpp through `whisper-rs` (pinned
+`=0.16.0`). Alternatives considered: a user-run Whisper server (no setup-free path), OpenAI's
+transcription API (voice leaves the machine) and Windows voice typing (Microsoft's online service
+plus a simulated Win+H). The user chose bundled local Whisper.
+
+- **Build.** whisper.cpp needs CMake and libclang, so it is the optional `dictation` feature:
+  `cargo test` still works without a C++ setup, and CI's Windows job builds and tests with it.
+  `.cargo/config.toml` sets `GGML_NATIVE=OFF` so release builds target AVX2, not the CI machine's
+  CPU. Linux doesn't enable it yet (no capture code there).
+- **Model.** Tiny, Base (default) or Small multilingual GGML files, downloaded only when the user
+  presses Download, streamed to `<data>/models/*.part`, checked for exact size and a pinned
+  SHA-256, then renamed. A model counts as installed when the file has the expected size. The
+  model is loaded for each dictation and dropped afterwards, so nothing stays resident while idle.
+- **Capture.** WASAPI shared mode on the default microphone with
+  `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY`, so Windows delivers 16 kHz mono float directly.
+  An event-driven worker thread (100 ms wait so stop is prompt) runs only while recording, which
+  is capped at 2 minutes.
+- **Shortcuts.** Two more global-hotkey slots (type into the app in front; dictate into bloop's
+  prompt). Those slots report press and release, which enables hold-to-talk; a setting switches
+  to tap-to-toggle. A release that arrives while the microphone is still opening is remembered.
+  Both are off until the first model download, which sets Ctrl+Alt+D and Ctrl+Alt+Shift+D.
+- **Output.** The prompt target appends to the notch input and opens the notch. The app target
+  types Unicode key events with `SendInput`, so the clipboard is not touched. Typing only goes to
+  the window that was in front when the shortcut was pressed. bloop first waits for Ctrl, Alt,
+  Shift and Windows to be let go so the text can't trigger shortcuts. If typing isn't possible,
+  the text goes to the clipboard. This is the user's own speech typed at their request, not model
+  output, so the "no tools for the model" rule is unaffected.
+- **Feedback.** A new presence event, `Pin`, keeps "Listening…" or "Transcribing…" in the pill
+  until it's released.
+
+
+## Media and volume in the notch (2026-11-30)
+
+`platform.rs` runs one `bloop-media` thread (COM multithreaded) that holds Windows'
+`GlobalSystemMediaTransportControlsSessionManager`. Session events (`CurrentSessionChanged`, and
+the current session's `PlaybackInfoChanged` and `MediaPropertiesChanged`) only send the thread a
+wake-up; the thread re-reads title, artist, play state and enabled buttons, re-subscribes when
+the current session changes, and sends `Event::Media` only when something differs. UI controls
+(play/pause, next, previous, volume, mute) go through the same channel, so all WinRT and COM
+calls stay on that thread, and the WinRT calls block with `IAsyncOperation::join` there. The
+master volume uses `IAudioEndpointVolume`. It is re-read when the panel opens and after each
+change; there's no volume-change callback, which would need the COM `implement` machinery.
+Album art is left out because it would need iced's `image` feature. The icon font gained mic,
+play, pause, skip, volume and ear glyphs, re-cut from lucide-static 1.61.0 with fonttools.
+
+The notch also gained a mic button (dictate into the prompt). Dictation's first use opens the
+Dictation page to download a model, rather than registering global shortcuts by default.
+
+
+## "Hey bloop" (2026-11-30)
+
+Opt-in (`wake_word`, default off) because an open microphone conflicts with "minimal CPU while
+idle"; the costs are measured and shown on the README.
+
+- **Listener** (`platform::Listener`): the dictation capture code, refactored to stream into a
+  callback, feeds `dictation::Vad`, an energy detector with an adaptive noise floor, 90 ms to
+  start, 300 ms pre-roll and 700 ms hangover. Speech bursts go to a channel. While paused, the
+  thread parks with the microphone closed (the Windows indicator goes out); the UI unparks it.
+- **Wake thread** (`ui/wake.rs`): keeps the Fast (tiny) model loaded, ignores bursts over
+  4 s, and transcribes the rest on 2 threads with the initial prompt "Hey bloop." (without it,
+  the tiny model hears "Hey Blue"). `dictation::wake_match` accepts a greeting (hey, hi, okay…)
+  plus a short word starting with "bl", optionally after one filler word. A bare wake waits
+  8 s for the next burst as the request.
+- **Safety.** A request never reaches a model by itself, since a false wake would send room
+  conversation to a cloud provider. `companion::parse_command` matches run locally; anything else
+  fills the prompt and opens the notch.
+- **Pausing.** In fullscreen or on the lock screen (presence hidden), while dictating, and while
+  a media session is playing (lyrics). The start/stop check rides the existing 2 s fullscreen
+  poll, so it adds no timer of its own.
+- Considered: openWakeWord or Porcupine (a new ONNX runtime or a proprietary key), and keeping
+  Whisper running on everything (CPU). The VAD gate plus tiny Whisper reuses what dictation
+  already ships.
+- **Why only Fast for the wake pass.** Measured: Balanced (base), primed with "Hey bloop.",
+  wrote "Remind me at 6 to call Sam." for a clip that began "Hey bloop", leaving out the primed
+  phrase, so it never woke. It also took 1.5 s per burst and 157 MB. Tiny kept the phrase on
+  every clip, so the wake pass is pinned to it and the switch offers its download.
+- Spoken times: tiny writes "6:30 p.m." as "630 pm". `parse_clock` accepts 3–4 digit times only
+  when am/pm follows. `merge_meridiem` joins a separate am/pm word onto the clock, and
+  `wake_match` returns the request as heard instead of rebuilding it from words.
+
+## Live activities and the dictation bubble (2026-12-01)
+
+The compact notch now works like a phone's dynamic island: a wing on each side of the words
+(`ui/live.rs`). Dictation shows an orange mic orb and voice bars. A tagged notification shows
+a tinted icon tile. Music shows the mascot and an equalizer. Plain peeks keep the mascot pill.
+
+- **Notices.** `Event::Peek` still carries only text, so `presence.rs` is unchanged. Instead,
+  `Island::notify` and `pin_notice` remember the last six messages with their `live::Notice`,
+  and the pill looks the visible message up. A queued peek keeps its tag.
+- **Mic level.** `platform::MicLevel` is an `AtomicU32` holding the f32 RMS of each capture
+  packet. The UI reads it on its 33 ms animation tick and smooths it (fast attack, slow
+  release). Nothing new polls: ticks run only while dictating, or while music plays and the
+  pill or panel is showing. Reduce motion keeps the shapes still, but the bars still follow
+  the voice.
+- **The bubble.** When dictating into another app, a third Iced window (92 × 34, created on
+  first use, then hidden and reused) sits under that app's text caret. The caret position comes
+  from `GetGUIThreadInfo` and `ClientToScreen`. Chromium, Electron and UWP apps often report no
+  caret, so the bubble then sits beside the mouse pointer. It must never become the foreground
+  window, because `type_text` refuses when the foreground changed. So Iced creates it hidden
+  (`visible: false`, so Iced never calls `set_visible`). `platform::prepare_bubble` adds
+  `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, and `show_bubble` places it with
+  `SWP_NOACTIVATE | SWP_SHOWWINDOW`. Its round ends are a window region, as with the notch,
+  because the DX12 swapchain is opaque. Not `WS_EX_LAYERED`, which breaks flip-model
+  presentation.
+- Considered: swapping the system cursor for an animated one (`SetSystemCursor`). It would
+  change the cursor for every app and stay changed if bloop crashed, so it was rejected.
+
+## Slides and weather (2026-12-01)
+
+Clicking the hover pill now opens a compact panel with three slides (`ui/slides.rs`) instead
+of the chat: Now (clock, date, next reminder or focus, optional weather), Music (the Now
+Playing card) and Controls. The chat is still the full-size panel. It opens from the shortcut,
+"Hey bloop", dictation into the prompt, the slides' chat button, or a click on a peek about a
+reply. A click on a reminder or focus peek opens the slides.
+
+- Presence is unchanged: both panels are `State::Open`. `slides::Panel` picks the content,
+  and `size_for(Shape::Expanded)` picks the size. That is the pill's width + 140 by 208 for
+  the slides, and the chat panel as before. Switching panels while open retargets the same
+  spring and re-cuts the region.
+- The clock ticks once a second only while the Now slide is open. Nothing ticks while the
+  notch is closed.
+- **Weather is a new network connection,** so it is opt-in (off by default) and listed on
+  the privacy page. The user chose approximate location from the IP address over typing a
+  city. `weather::locate` asks ipapi.co once, when weather is turned on or on Refresh
+  location, and the place is saved in the config. `weather::current` asks Open-Meteo, with
+  coordinates rounded to two decimals, only when the Now slide is showing and the last
+  reading is older than 30 minutes. No background polling, no key. Replies are capped at
+  16 KB and parsed into numbers; the city has control characters stripped.
+- Considered: Windows' location API (precise but needs a permission prompt and WinRT
+  plumbing); a typed city with Open-Meteo's geocoder (one service fewer, more typing).
+- Debug builds accept `BLOOP_DEBUG_SLIDE=<n>` to open a slide at start, for screenshots
+  without simulated input.

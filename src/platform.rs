@@ -43,6 +43,16 @@ pub enum Event {
     Ready(Controller),
     Toggle,
     Ask,
+    /// A dictation shortcut went down (`pressed`) or up. `prompt` picks bloop's prompt as the
+    /// target instead of the app in front.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Dictate {
+        prompt: bool,
+        pressed: bool,
+    },
+    /// What's playing and the volume changed (Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Media(NowPlaying),
     Settings,
     Quit,
     Warning(String),
@@ -61,6 +71,8 @@ pub struct Controller {
     sender: std::sync::mpsc::Sender<Command>,
     #[cfg(windows)]
     thread_id: u32,
+    #[cfg(windows)]
+    media: Option<std::sync::mpsc::Sender<MediaSignal>>,
     #[cfg(target_os = "linux")]
     linux: tokio::sync::mpsc::UnboundedSender<linux::shortcuts::Command>,
 }
@@ -76,6 +88,8 @@ struct ThreadState {
 enum Command {
     Shortcut(String),
     AskShortcut(String),
+    /// Dictation shortcuts: type into the app in front, and into bloop's prompt.
+    Dictate(String, String),
 }
 
 impl Controller {
@@ -90,6 +104,24 @@ impl Controller {
             .send(linux::shortcuts::Command::AskShortcut(value));
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = value;
+    }
+
+    /// Dictation shortcuts (empty disables). Windows only for now.
+    pub fn dictate_shortcuts(&self, typing: String, prompt: String) {
+        #[cfg(windows)]
+        self.send(Command::Dictate(typing, prompt));
+        #[cfg(not(windows))]
+        let _ = (typing, prompt);
+    }
+
+    /// Media keys and volume for the notch's now-playing row. Windows only for now.
+    pub fn media(&self, control: MediaControl) {
+        #[cfg(windows)]
+        if let Some(media) = &self.media {
+            let _ = media.send(MediaSignal::Control(control));
+        }
+        #[cfg(not(windows))]
+        let _ = control;
     }
 
     pub fn shortcut(&self, value: String) {
@@ -283,7 +315,9 @@ const WAKE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 42;
 
 #[cfg(any(windows, target_os = "linux"))]
 #[derive(Default)]
-pub(crate) struct Shortcuts([Option<global_hotkey::hotkey::HotKey>; 2]);
+/// Slots: 0 toggle, 1 ask about clipboard, 2 dictate into the app in front, 3 dictate into
+/// bloop's prompt. Only slot 0 is required.
+pub(crate) struct Shortcuts([Option<global_hotkey::hotkey::HotKey>; 4]);
 
 #[cfg(any(windows, target_os = "linux"))]
 impl Shortcuts {
@@ -297,13 +331,24 @@ impl Shortcuts {
         }
     }
 
+    /// Dictation shortcuts report both press and release (hold to talk).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn dictation_event(&self, id: u32, pressed: bool) -> Option<Event> {
+        (2..4)
+            .find(|&slot| self.0[slot].is_some_and(|key| key.id() == id))
+            .map(|slot| Event::Dictate {
+                prompt: slot == 3,
+                pressed,
+            })
+    }
+
     pub(crate) fn apply(
         &mut self,
         slot: usize,
         value: &str,
         mut register: impl FnMut(bool, global_hotkey::hotkey::HotKey) -> Result<(), String>,
     ) -> Result<(), String> {
-        let next = if slot == 1 && value.is_empty() {
+        let next = if slot > 0 && value.is_empty() {
             None
         } else {
             validate_shortcut(value)?;
@@ -316,8 +361,8 @@ impl Shortcuts {
         if next == self.0[slot] {
             return Ok(());
         }
-        if next.is_some() && next == self.0[1 - slot] {
-            return Err("This key combination is already used by the other bloop shortcut.".into());
+        if next.is_some() && (0..self.0.len()).any(|other| other != slot && self.0[other] == next) {
+            return Err("This key combination is already used by another bloop shortcut.".into());
         }
         if let Some(key) = next {
             register(true, key)?;
@@ -370,6 +415,7 @@ fn run(
     let controller = Controller {
         sender: commands,
         thread_id,
+        media: spawn_media(sender.clone()),
     };
     sender
         .send(Event::Ready(controller))
@@ -379,9 +425,16 @@ fn run(
     let shortcuts = std::sync::Arc::new(std::sync::Mutex::new(Shortcuts::default()));
     let hotkey_shortcuts = shortcuts.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        if event.state == HotKeyState::Pressed
-            && let Some(action) = hotkey_shortcuts.lock().unwrap().event(event.id)
-        {
+        let pressed = event.state == HotKeyState::Pressed;
+        let shortcuts = hotkey_shortcuts.lock().unwrap();
+        let action = if pressed {
+            shortcuts.event(event.id)
+        } else {
+            None
+        }
+        .or_else(|| shortcuts.dictation_event(event.id, pressed));
+        drop(shortcuts);
+        if let Some(action) = action {
             let _ = hotkey_sender.send(action);
         }
     }));
@@ -455,11 +508,15 @@ fn run(
             break;
         }
         if msg.message == WAKE {
-            for command in inbox.try_iter() {
-                let (slot, value, label) = match command {
-                    Command::Shortcut(value) => (0, value, "Global shortcut"),
-                    Command::AskShortcut(value) => (1, value, "Ask about clipboard shortcut"),
-                };
+            for command in inbox.try_iter().flat_map(|command| match command {
+                Command::Shortcut(value) => vec![(0, value, "Global shortcut")],
+                Command::AskShortcut(value) => vec![(1, value, "Ask about clipboard shortcut")],
+                Command::Dictate(typing, prompt) => vec![
+                    (2, typing, "Dictation shortcut"),
+                    (3, prompt, "Dictate-to-bloop shortcut"),
+                ],
+            }) {
+                let (slot, value, label) = command;
                 let result = shortcuts.lock().unwrap().apply(slot, &value, |add, key| {
                     if add {
                         manager.register(key)
@@ -604,6 +661,48 @@ pub fn open_url(url: &str) -> Result<(), String> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         Err("Opening links isn't supported on this platform yet.".into())
+    }
+}
+
+/// The local clock's offset from UTC in seconds right now (east positive), including
+/// daylight saving. Errors count as UTC.
+pub fn utc_offset_secs() -> i64 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Time::{
+            GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+        };
+        let mut info = TIME_ZONE_INFORMATION::default();
+        // SAFETY: `info` is a valid, writable TIME_ZONE_INFORMATION for the call's duration.
+        let id = unsafe { GetTimeZoneInformation(&mut info) };
+        if id == TIME_ZONE_ID_INVALID {
+            return 0;
+        }
+        // 2 is TIME_ZONE_ID_DAYLIGHT.
+        let extra = if id == 2 {
+            info.DaylightBias
+        } else {
+            info.StandardBias
+        };
+        -i64::from(info.Bias + extra) * 60
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `time` with a null pointer only returns the time; `localtime_r` writes
+        // into the `tm` we own and reads `now`, both valid for the call.
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&now, &mut tm).is_null() {
+                0
+            } else {
+                tm.tm_gmtoff
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        0
     }
 }
 
@@ -1471,8 +1570,878 @@ pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// What's playing in the app Windows treats as the current media session (Spotify, a browser
+/// tab, …), plus the speakers' volume.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct NowPlaying {
+    /// Nothing when no app has a media session.
+    pub track: Option<Track>,
+    /// Master volume 0.0–1.0 and mute, when there are speakers.
+    pub volume: Option<(f32, bool)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Track {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub can_previous: bool,
+    pub can_next: bool,
+    pub can_toggle: bool,
+}
+
+/// A media control from the UI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum MediaControl {
+    /// Re-read everything (the panel opened).
+    Refresh,
+    TogglePlay,
+    Next,
+    Previous,
+    SetVolume(f32),
+    ToggleMute,
+}
+
+#[cfg(windows)]
+enum MediaSignal {
+    /// A session event fired; re-read.
+    Changed,
+    Control(MediaControl),
+}
+
+/// Runs the media thread: subscribes to Windows' media sessions and reports changes as
+/// `Event::Media`. Event-driven: it sleeps on a channel until Windows or the UI signals.
+#[cfg(windows)]
+fn spawn_media(
+    events: tokio::sync::mpsc::UnboundedSender<Event>,
+) -> Option<std::sync::mpsc::Sender<MediaSignal>> {
+    let (tx, rx) = std::sync::mpsc::channel::<MediaSignal>();
+    let signal = tx.clone();
+    std::thread::Builder::new()
+        .name("bloop-media".into())
+        .spawn(move || {
+            if let Err(error) = media_loop(&events, &signal, &rx) {
+                tracing::warn!("media controls unavailable: {error}");
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+#[cfg(windows)]
+fn media_loop(
+    events: &tokio::sync::mpsc::UnboundedSender<Event>,
+    signal: &std::sync::mpsc::Sender<MediaSignal>,
+    inbox: &std::sync::mpsc::Receiver<MediaSignal>,
+) -> windows::core::Result<()> {
+    use windows::{
+        Foundation::TypedEventHandler,
+        Media::Control::{
+            GlobalSystemMediaTransportControlsSession as Session,
+            GlobalSystemMediaTransportControlsSessionManager as Manager,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+        },
+        Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
+    };
+    // SAFETY: initialises COM (multithreaded) for this thread, which lives for the app.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+    let manager = Manager::RequestAsync()?.join()?;
+    /// An event handler that only wakes this thread to re-read.
+    fn changed<S: windows::core::RuntimeType + 'static, A: windows::core::RuntimeType + 'static>(
+        tx: std::sync::mpsc::Sender<MediaSignal>,
+    ) -> TypedEventHandler<S, A> {
+        TypedEventHandler::new(move |_, _| {
+            let _ = tx.send(MediaSignal::Changed);
+            Ok(())
+        })
+    }
+    manager.CurrentSessionChanged(&changed(signal.clone()))?;
+    // The session whose events we hold, with its subscription tokens.
+    let mut watched: Option<(Session, i64, i64)> = None;
+    let mut last: Option<NowPlaying> = None;
+    let mut next = Some(MediaSignal::Changed);
+    loop {
+        let message = match next.take() {
+            Some(message) => message,
+            None => match inbox.recv() {
+                Ok(message) => message,
+                Err(_) => return Ok(()),
+            },
+        };
+        let session = manager.GetCurrentSession().ok();
+        if let MediaSignal::Control(control) = message {
+            let result = match (control, &session) {
+                (MediaControl::TogglePlay, Some(s)) => {
+                    s.TryTogglePlayPauseAsync()?.join().map(drop)
+                }
+                (MediaControl::Next, Some(s)) => s.TrySkipNextAsync()?.join().map(drop),
+                (MediaControl::Previous, Some(s)) => s.TrySkipPreviousAsync()?.join().map(drop),
+                (MediaControl::SetVolume(level), _) => {
+                    set_volume(Some(level), None);
+                    Ok(())
+                }
+                (MediaControl::ToggleMute, _) => {
+                    if let Some((_, muted)) = read_volume() {
+                        set_volume(None, Some(!muted));
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                tracing::debug!("media control failed: {error}");
+            }
+        }
+        // Follow the current session's own events.
+        let same = match (&watched, &session) {
+            (Some((w, _, _)), Some(s)) => w == s,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            if let Some((old, a, b)) = watched.take() {
+                let _ = old.RemovePlaybackInfoChanged(a);
+                let _ = old.RemoveMediaPropertiesChanged(b);
+            }
+            if let Some(s) = &session {
+                let a = s.PlaybackInfoChanged(&changed(signal.clone()))?;
+                let b = s.MediaPropertiesChanged(&changed(signal.clone()))?;
+                watched = Some((s.clone(), a, b));
+            }
+        }
+        let track = session.as_ref().and_then(|s| {
+            let info = s.GetPlaybackInfo().ok()?;
+            let controls = info.Controls().ok()?;
+            let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+            Some(Track {
+                title: props.Title().map(|t| t.to_string()).unwrap_or_default(),
+                artist: props.Artist().map(|t| t.to_string()).unwrap_or_default(),
+                playing: info.PlaybackStatus().ok() == Some(Status::Playing),
+                can_previous: controls.IsPreviousEnabled().unwrap_or(false),
+                can_next: controls.IsNextEnabled().unwrap_or(false),
+                can_toggle: controls.IsPlayPauseToggleEnabled().unwrap_or(false),
+            })
+        });
+        let now = NowPlaying {
+            track: track.filter(|t| !t.title.is_empty()),
+            volume: read_volume(),
+        };
+        if last.as_ref() != Some(&now) {
+            last = Some(now.clone());
+            if events.send(Event::Media(now)).is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn endpoint_volume() -> Option<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume> {
+    use windows::Win32::{
+        Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender},
+        System::Com::{CLSCTX_ALL, CoCreateInstance},
+    };
+    // SAFETY: standard COM activation; called on the media thread, which initialised COM.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+    // SAFETY: live enumerator; the device and its volume interface are owned here.
+    unsafe {
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        device.Activate(CLSCTX_ALL, None).ok()
+    }
+}
+
+#[cfg(windows)]
+fn read_volume() -> Option<(f32, bool)> {
+    let volume = endpoint_volume()?;
+    // SAFETY: plain getters on a live COM interface.
+    unsafe {
+        Some((
+            volume.GetMasterVolumeLevelScalar().ok()?,
+            volume.GetMute().ok()?.as_bool(),
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn set_volume(level: Option<f32>, mute: Option<bool>) {
+    let Some(volume) = endpoint_volume() else {
+        return;
+    };
+    // SAFETY: setters on a live COM interface; a null event-context GUID is allowed.
+    unsafe {
+        if let Some(level) = level {
+            let _ = volume.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
+        }
+        if let Some(mute) = mute {
+            let _ = volume.SetMute(mute, std::ptr::null());
+        }
+    }
+}
+
+/// How loud the microphone is right now, shared between the recording thread (which
+/// writes the RMS of each packet) and the UI (which reads it on its animation ticks).
+#[derive(Debug, Clone, Default)]
+pub struct MicLevel(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl MicLevel {
+    /// The latest packet's RMS, 0.0 (silence) up to about 1.0.
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn set(&self, level: f32) {
+        self.0
+            .store(level.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Records the RMS of `samples`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn measure(&self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+        self.set(power.sqrt());
+    }
+}
+
+/// A microphone recording in progress (dictation). Audio arrives as 16 kHz mono f32,
+/// converted by Windows' audio engine. Dropping it stops the recording.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Recorder {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Result<Vec<f32>, String>>>,
+}
+
+impl Recorder {
+    /// Opens the default microphone and starts recording on a worker thread, reporting
+    /// how loud it is to `level` as it goes.
+    pub fn start(level: MicLevel) -> Result<Recorder, String> {
+        #[cfg(windows)]
+        {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let flag = stop.clone();
+            let thread = std::thread::Builder::new()
+                .name("bloop-mic".into())
+                .spawn(move || {
+                    let max =
+                        bloop::dictation::MAX_SECONDS * bloop::dictation::SAMPLE_RATE as usize;
+                    let mut audio = Vec::with_capacity(16_000 * 10);
+                    let result = capture(&flag, &ready_tx, &mut |samples| {
+                        level.measure(samples);
+                        audio.extend_from_slice(samples);
+                        audio.len() < max
+                    });
+                    level.set(0.0);
+                    result?;
+                    audio.truncate(max);
+                    Ok(audio)
+                })
+                .map_err(|e| e.to_string())?;
+            match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Ok(())) => Ok(Recorder {
+                    stop,
+                    thread: Some(thread),
+                }),
+                Ok(Err(error)) => {
+                    let _ = thread.join();
+                    Err(error)
+                }
+                Err(_) => {
+                    stop.store(true, std::sync::atomic::Ordering::Release);
+                    Err("The microphone didn't start.".into())
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = level;
+            Err("Dictation isn't supported on this platform yet.".into())
+        }
+    }
+
+    /// Stops and returns the audio (16 kHz mono).
+    pub fn finish(mut self) -> Result<Vec<f32>, String> {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.thread
+            .take()
+            .ok_or("Not recording.")?
+            .join()
+            .map_err(|_| "The microphone thread failed.".to_owned())?
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl std::fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recorder")
+    }
+}
+
+#[cfg(windows)]
+/// Streams the default microphone as 16 kHz mono to `sink` until `stop` is set or `sink`
+/// returns false. `ready` hears once whether the microphone opened.
+fn capture(
+    stop: &std::sync::atomic::AtomicBool,
+    ready: &std::sync::mpsc::Sender<Result<(), String>>,
+    sink: &mut dyn FnMut(&[f32]) -> bool,
+) -> Result<(), String> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        Media::Audio::{
+            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
+            IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole,
+        },
+        System::{
+            Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+            },
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
+    };
+    let rate = bloop::dictation::SAMPLE_RATE;
+    // SAFETY: initialises COM for this worker thread only; balanced by CoUninitialize below.
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let result = (|| -> Result<(), String> {
+        let fail = |what: &str, e: windows::core::Error| format!("{what}: {}", e.message());
+        // SAFETY: standard COM activation of the system device enumerator.
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                .map_err(|e| fail("No audio devices", e))?;
+        // SAFETY: enumerator is a live COM object; the returned device is owned by us.
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
+            .map_err(|e| fail("No microphone found", e))?;
+        // SAFETY: activates an IAudioClient on the live device with default parameters.
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+            .map_err(|e| fail("Couldn't open the microphone", e))?;
+        let format = WAVEFORMATEX {
+            wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
+            nChannels: 1,
+            nSamplesPerSec: rate,
+            nAvgBytesPerSec: rate * 4,
+            nBlockAlign: 4,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        // SAFETY: `format` outlives the call; a 200 ms shared-mode buffer with event callback,
+        // the engine converting to our 16 kHz mono float format.
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                2_000_000,
+                0,
+                &format,
+                None,
+            )
+        }
+        .map_err(|e| fail("Couldn't start the microphone", e))?;
+        // SAFETY: an unnamed auto-reset event owned by this function and closed below.
+        let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|e| e.to_string())?;
+        let run = (|| -> Result<(), String> {
+            // SAFETY: the event handle is valid until CloseHandle below.
+            unsafe { client.SetEventHandle(event) }.map_err(|e| e.to_string())?;
+            // SAFETY: the client was initialised for capture above.
+            let capture: IAudioCaptureClient =
+                unsafe { client.GetService() }.map_err(|e| e.to_string())?;
+            // SAFETY: initialised client; stopped below before it is released.
+            unsafe { client.Start() }.map_err(|e| fail("Couldn't start the microphone", e))?;
+            let _ = ready.send(Ok(()));
+            let silence = vec![0.0f32; rate as usize];
+            let mut more = true;
+            while more && !stop.load(std::sync::atomic::Ordering::Acquire) {
+                // SAFETY: valid event handle; waits at most 100 ms so `stop` is seen promptly.
+                let _ = unsafe { WaitForSingleObject(event, 100) };
+                loop {
+                    // SAFETY: the capture client is live while the stream runs.
+                    let packet =
+                        unsafe { capture.GetNextPacketSize() }.map_err(|e| e.to_string())?;
+                    if packet == 0 {
+                        break;
+                    }
+                    let mut data = std::ptr::null_mut();
+                    let mut frames = 0u32;
+                    let mut flags = 0u32;
+                    // SAFETY: out-pointers are valid locals; the buffer is released below.
+                    unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }
+                        .map_err(|e| e.to_string())?;
+                    let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                    if silent || data.is_null() {
+                        more &= sink(&silence[..(frames as usize).min(silence.len())]);
+                    } else {
+                        // SAFETY: the engine hands out `frames` mono f32 frames at `data`
+                        // until ReleaseBuffer; they are copied out before releasing.
+                        let samples = unsafe {
+                            std::slice::from_raw_parts(data.cast::<f32>(), frames as usize)
+                        };
+                        more &= sink(samples);
+                    }
+                    // SAFETY: releases exactly the frames GetBuffer handed out.
+                    unsafe { capture.ReleaseBuffer(frames) }.map_err(|e| e.to_string())?;
+                }
+            }
+            // SAFETY: stops the stream started above.
+            let _ = unsafe { client.Stop() };
+            Ok(())
+        })();
+        // SAFETY: closes the event created above; nothing waits on it any more.
+        let _ = unsafe { CloseHandle(event) };
+        run
+    })();
+    if com.is_ok() {
+        // SAFETY: balances the successful CoInitializeEx above on the same thread.
+        unsafe { CoUninitialize() };
+    }
+    if let Err(error) = &result {
+        let _ = ready.send(Err(error.clone()));
+    }
+    result
+}
+
+/// "Hey bloop": an always-on microphone stream cut into speech segments by a cheap voice
+/// detector. Segments go to `segments`; transcribing them is the caller's job. While
+/// paused, the microphone is closed (the Windows mic indicator goes out).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Listener {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Listener {
+    /// Starts listening. Errors (no microphone) are sent as `Err` and retried every 10 s.
+    pub fn start(segments: std::sync::mpsc::Sender<Result<Vec<f32>, String>>) -> Listener {
+        #[cfg(windows)]
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, atomic::AtomicBool};
+        let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let (stop_flag, pause_flag) = (stop.clone(), paused.clone());
+        let thread = std::thread::Builder::new()
+            .name("bloop-wake-mic".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                while !stop_flag.load(Ordering::Acquire) {
+                    if pause_flag.load(Ordering::Acquire) {
+                        // Woken by `set_paused(false)` or drop.
+                        std::thread::park();
+                        continue;
+                    }
+                    let mut vad = bloop::dictation::Vad::new(700, 15.0);
+                    let (ready_tx, _ready_rx) = std::sync::mpsc::channel();
+                    let result = capture(&stop_flag, &ready_tx, &mut |samples| {
+                        for segment in vad.push(samples) {
+                            if segments.send(Ok(segment)).is_err() {
+                                stop_flag.store(true, Ordering::Release);
+                            }
+                        }
+                        !pause_flag.load(Ordering::Acquire)
+                    });
+                    if let Err(error) = result {
+                        if segments.send(Err(error)).is_err() {
+                            return;
+                        }
+                        std::thread::park_timeout(std::time::Duration::from_secs(10));
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (stop_flag, pause_flag);
+                    let _ = segments.send(Err(
+                        "\"Hey bloop\" isn't supported on this platform yet.".into(),
+                    ));
+                }
+            })
+            .ok();
+        Listener {
+            stop,
+            paused,
+            thread,
+        }
+    }
+
+    /// Closes the microphone while `paused` (fullscreen, dictating, music playing).
+    pub fn set_paused(&self, paused: bool) {
+        let was = self
+            .paused
+            .swap(paused, std::sync::atomic::Ordering::AcqRel);
+        if was
+            && !paused
+            && let Some(thread) = &self.thread
+        {
+            thread.thread().unpark();
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listener")
+    }
+}
+
+/// The native handle of an Iced window (Windows).
+#[cfg(windows)]
+fn hwnd_of(window: &dyn iced::window::Window) -> Option<windows::Win32::Foundation::HWND> {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
+}
+
+/// Makes the dictation bubble a tool window that never takes focus: dictated text is typed
+/// into the window in front, so the bubble must never become it.
+pub fn prepare_bubble(window: &dyn iced::window::Window) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        };
+        let Some(hwnd) = hwnd_of(window) else {
+            return;
+        };
+        // SAFETY: hwnd is the live bubble window owned by this process.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let style = (style & !(WS_EX_APPWINDOW.0 as isize))
+            | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
+        // SAFETY: as above; only extended style bits change.
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style) };
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+/// Shows the dictation bubble just under the text cursor of `target` (the window being
+/// dictated into), or by the mouse pointer when that app doesn't report a caret
+/// (Chromium, Electron and UWP apps often don't). Never activates the bubble.
+pub fn show_bubble(window: &dyn iced::window::Window, target: isize) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::{HWND, POINT, RECT},
+            Graphics::Gdi::{
+                ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+                MonitorFromPoint,
+            },
+            UI::{
+                HiDpi::GetDpiForWindow,
+                WindowsAndMessaging::{
+                    GUITHREADINFO, GetCursorPos, GetGUIThreadInfo, GetWindowRect,
+                    GetWindowThreadProcessId, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
+                    SWP_SHOWWINDOW, SetWindowPos,
+                },
+            },
+        };
+        let Some(hwnd) = hwnd_of(window) else {
+            return;
+        };
+        // SAFETY: hwnd is the live bubble window.
+        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        let gap = (6.0 * scale) as i32;
+        let caret = (|| {
+            let target = HWND(target as *mut _);
+            // SAFETY: a stale or zero handle only makes the call return 0.
+            let thread = unsafe { GetWindowThreadProcessId(target, None) };
+            if thread == 0 {
+                return None;
+            }
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `info` is a valid GUITHREADINFO with cbSize set.
+            unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+            let rect = info.rcCaret;
+            if info.hwndCaret.is_invalid() || rect.bottom <= rect.top {
+                return None;
+            }
+            let mut point = POINT {
+                x: rect.left,
+                y: rect.bottom,
+            };
+            // SAFETY: hwndCaret came from the system; `point` is a valid local.
+            unsafe { ClientToScreen(info.hwndCaret, &mut point) }
+                .as_bool()
+                .then_some(POINT {
+                    x: point.x - gap,
+                    y: point.y + gap,
+                })
+        })();
+        let point = caret.or_else(|| {
+            let mut cursor = POINT::default();
+            // SAFETY: writes the pointer position into a valid local.
+            unsafe { GetCursorPos(&mut cursor) }.ok()?;
+            // Down and to the right, like a badge on the pointer.
+            Some(POINT {
+                x: cursor.x + 3 * gap,
+                y: cursor.y + 4 * gap,
+            })
+        });
+        let Some(mut point) = point else {
+            return;
+        };
+        let mut own = RECT::default();
+        // SAFETY: writes the bubble's rect into a valid local.
+        let _ = unsafe { GetWindowRect(hwnd, &mut own) };
+        let (w, h) = (own.right - own.left, own.bottom - own.top);
+        // Keep it on the caret's screen, above the taskbar.
+        // SAFETY: plain value arguments.
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a valid MONITORINFO with cbSize set.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            let work = info.rcWork;
+            if point.y + h > work.bottom {
+                // No room below: sit above the caret line instead.
+                point.y -= h + 3 * gap;
+            }
+            point.x = point.x.clamp(work.left, (work.right - w).max(work.left));
+            point.y = point.y.clamp(work.top, (work.bottom - h).max(work.top));
+        }
+        // SAFETY: hwnd is live; NOACTIVATE keeps the foreground window where it is.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                point.x,
+                point.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = (window, target);
+}
+
+/// Hides the dictation bubble (it is kept for next time).
+pub fn hide_bubble(window: &dyn iced::window::Window) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        if let Some(hwnd) = hwnd_of(window) {
+            // SAFETY: hwnd is the live bubble window.
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+/// The window in front, to type dictated text back into it later.
+pub fn foreground_window() -> isize {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        // SAFETY: takes no arguments; returns a handle value we only compare.
+        unsafe { GetForegroundWindow() }.0 as isize
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Types `text` into the window in front as Unicode key events (the clipboard is never
+/// touched). Refuses if a different window is now in front, and first waits for Ctrl,
+/// Alt, Shift and Windows to be let go so the text can't trigger shortcuts.
+pub fn type_text(text: &str, window: isize) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+            VK_SHIFT,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let held = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+                .iter()
+                // SAFETY: reads global key state; no pointers.
+                .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0);
+            if !held {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("Let go of Ctrl, Alt, Shift and Windows to type the text.".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if foreground_window() != window {
+            return Err("You switched windows, so bloop didn't type it.".into());
+        }
+        let key = |unit: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: if up {
+                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                    } else {
+                        KEYEVENTF_UNICODE
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs: Vec<INPUT> = text
+            .replace(['\r', '\n'], " ")
+            .encode_utf16()
+            .flat_map(|unit| [key(unit, false), key(unit, true)])
+            .collect();
+        // SAFETY: `inputs` is a valid slice of keyboard INPUTs; the size is the struct size.
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != inputs.len() {
+            return Err("Windows blocked typing into that window.".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (text, window);
+        Err("Typing dictated text isn't supported on this platform yet.".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Starts the real media thread and waits for its first report.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads this PC's media session and volume"]
+    fn media_thread_reports_volume_and_session() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let control = super::spawn_media(tx).expect("media thread");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let first = loop {
+            match rx.try_recv() {
+                Ok(super::Event::Media(now)) => break now,
+                Ok(_) => {}
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => panic!("no media report"),
+            }
+        };
+        println!(
+            "track: {:?}",
+            first.track.as_ref().map(|t| (t.playing, t.can_next))
+        );
+        println!("volume: {:?}", first.volume);
+        assert!(first.volume.is_some(), "speakers should report a volume");
+        // A refresh with nothing changed sends nothing new.
+        control
+            .send(super::MediaSignal::Control(super::MediaControl::Refresh))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Listens for 20 s and reports this process's CPU time (the idle cost of "Hey bloop"
+    /// without transcription). Nothing is recorded or kept beyond segment lengths.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens the microphone for 20 s"]
+    fn wake_listener_idle_cpu() {
+        use windows::Win32::{
+            Foundation::FILETIME,
+            System::Threading::{GetCurrentProcess, GetProcessTimes},
+        };
+        fn cpu() -> f64 {
+            let (mut a, mut b, mut k, mut u) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            // SAFETY: valid out-pointers for the current process's times.
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) }
+                .unwrap();
+            let t = |f: FILETIME| {
+                ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) as f64 / 1e7
+            };
+            t(k) + t(u)
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = super::Listener::start(tx);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let (before, started) = (cpu(), std::time::Instant::now());
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        let used = cpu() - before;
+        let wall = started.elapsed().as_secs_f64();
+        let results: Vec<_> = rx.try_iter().collect();
+        assert!(
+            results.iter().all(|r| r.is_ok()),
+            "{:?}",
+            results.iter().find(|r| r.is_err())
+        );
+        let segments: Vec<usize> = results.into_iter().flatten().map(|s| s.len()).collect();
+        drop(listener);
+        println!(
+            "cpu {:.3}s over {:.1}s = {:.2}% of one core; segments {:?}",
+            used,
+            wall,
+            used / wall * 100.0,
+            segments
+        );
+        assert!(
+            used / wall < 0.05,
+            "listening should stay under 5% of one core"
+        );
+    }
+
+    /// Opens the default microphone for a second; only the sample count is checked.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens the microphone"]
+    fn microphone_records_16khz_mono() {
+        let level = super::MicLevel::default();
+        let recorder = super::Recorder::start(level.clone()).expect("microphone");
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let audio = recorder.finish().expect("audio");
+        println!("samples: {}, final level {}", audio.len(), level.get());
+        assert_eq!(
+            level.get(),
+            0.0,
+            "the level falls to silence once recording stops"
+        );
+        assert!((12_000..=20_000).contains(&audio.len()), "{}", audio.len());
+        assert!(audio.iter().all(|s| s.is_finite()));
+    }
+
     #[cfg(windows)]
     #[test]
     fn shortcuts_are_independent_and_keep_old_binding_on_failure() {
@@ -1489,7 +2458,7 @@ mod tests {
         };
         shortcuts.apply(0, "Ctrl+Alt+B", &mut change).unwrap();
         shortcuts.apply(1, "Ctrl+Alt+C", &mut change).unwrap();
-        let [Some(toggle), Some(ask)] = shortcuts.0 else {
+        let [Some(toggle), Some(ask), None, None] = shortcuts.0 else {
             panic!("both registered")
         };
         assert!(matches!(shortcuts.event(toggle.id()), Some(Event::Toggle)));
@@ -1502,7 +2471,20 @@ mod tests {
                 .apply(1, "Ctrl+Alt+D", |_, _| Err("occupied".into()))
                 .is_err()
         );
-        assert_eq!(shortcuts.0, [Some(toggle), Some(ask)]);
+        assert_eq!(shortcuts.0, [Some(toggle), Some(ask), None, None]);
+        // Dictation slots report press and release; they can't reuse another slot's keys.
+        shortcuts.apply(2, "Ctrl+Alt+D", &mut change).unwrap();
+        assert!(shortcuts.apply(3, "Ctrl+Alt+D", &mut change).is_err());
+        let dictate = shortcuts.0[2].unwrap();
+        assert!(matches!(
+            shortcuts.dictation_event(dictate.id(), false),
+            Some(Event::Dictate {
+                prompt: false,
+                pressed: false
+            })
+        ));
+        assert!(shortcuts.event(dictate.id()).is_none());
+        shortcuts.apply(2, "", &mut change).unwrap();
         shortcuts.apply(1, "", &mut change).unwrap();
         assert!(shortcuts.event(ask.id()).is_none());
         assert!(matches!(shortcuts.event(toggle.id()), Some(Event::Toggle)));

@@ -1054,3 +1054,163 @@ back to a full parse otherwise. `longer_unrelated_text_replaces_the_old_reply` f
 without the guard and passes with it. The reviewer's split-point check (every two-way
 split of ten tricky inputs) matched a full parse everywhere; the one rendering
 difference, indented code blocks streamed in chunks, also appears at baseline `1425657`.
+
+
+## Coding-tool usage page (2026-11-29)
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
+- `usage` unit tests: last `token_count` wins; null limits and a cut first line are skipped;
+  newest session without limits falls back to an older one; missing folders are `None`; a passed
+  reset reads as 0 %; Claude totals split by 5 h / 7 d, duplicate lines count once, non-assistant
+  and malformed lines are ignored; RFC 3339 parsing checked against Python's `datetime`.
+- `usage_page_reads_once_on_entry_and_renders_results`: opening the page starts one read, Refresh
+  during a read is ignored, results and errors render.
+- Real files on the dev machine (release build, throwaway example, removed): Codex's 5-hour and
+  weekly windows read, each reset time inside its window's length; Claude Code totals non-zero
+  for both spans. About 0.3 s per read.
+- Claude de-duplication: in a real transcript, 23 of 41 replies were logged on several lines and
+  every copy carried identical usage, so keeping the first copy is exact.
+- Codex logs on that machine had two `limit_id`s: `codex` (the plan limit) and `premium` (always
+  null windows). Only `codex` (or no id) is read.
+- Not verified: the page on screen (the installed copy was running and only one bloop may run);
+  Linux paths; Codex's file layout on other Codex versions.
+
+
+## Companion (2026-11-29)
+
+- `companion` unit tests: reminder phrases (at / in / tomorrow / tonight, 12- and 24-hour clocks,
+  bare hours choosing the next of AM/PM), non-commands and questions stay chat, to-do / note / focus
+  parsing, the due-time field, time formatting, civil dates and weekdays checked against Python,
+  habit streaks, and a SQLite round trip (add, fire, snooze, plan, notes edit, habit toggle and
+  cascade delete).
+- UI state tests: quick commands don't start a model request and confirm in the status line; an
+  ordinary question still sends; a due reminder peeks with its text; a stale reminder timer does
+  nothing; focus starts (peek) and stops; Today, Tasks and Notes render.
+- Not verified: the pages and peeks on screen; the reminder firing on wall-clock time after a real
+  sleep/resume; Linux.
+
+
+## Dictation (2026-11-29)
+
+- Built whisper.cpp locally (MSVC 14.44, CMake from VS 2019 Build Tools with the NMake generator,
+  libclang 18 for bindgen; the crate's pre-generated bindings are Linux-only and fail on Windows).
+- `tests/dictation.rs` (opt-in, `--features dictation`): downloaded the tiny model through
+  `dictation::download` with SHA-256 verification, then transcribed a 4 s Windows TTS clip in
+  0.4 s (release): "Hello Blue. This is a dictation test for the notch." ("bloop" heard as "Blue").
+- `microphone_records_16khz_mono` (opt-in): one second from the real default microphone gave
+  15 809 samples, so the 16 kHz mono conversion works. The audio wasn't kept.
+- Unit and UI tests: resampling and mixing, text cleanup, pinned models; hold and toggle flows,
+  the other shortcut's release ignored, an early release honoured, the prompt target appends and
+  opens the notch, typing failure falls back to the clipboard, shortcut validation, page renders,
+  and a build without the feature says so; shortcut slots (dictation keys report release, no
+  duplicates across slots); pinned presence peeks.
+- clippy is clean with and without `--features dictation`.
+- Not verified: typing into another app (that would mean driving the desktop with simulated keys,
+  which AGENTS.md rules out); the full shortcut, mic, transcribe and type path on screen; CI's
+  Windows image building whisper.cpp; Linux (not supported yet).
+
+### Review follow-up (2026-11-29)
+
+- Quick-command parsing sliced the original text at offsets from its lowercased copy, so
+  characters whose lowercase has a different byte length (`İ`, the Kelvin sign) could panic on
+  Send. Prefixes now match ASCII-case-insensitively on the original and words are lowercased one
+  by one; `case_changing_characters_dont_panic` covers it (it panicked before the fix).
+- Dictation steps (opening the microphone, transcribing, typing) run on their own threads instead
+  of tokio's blocking pool, which is capped at `cli::BLOCKING_THREADS` (4) with 3 held by a CLI
+  reply.
+- Checked: `GGML_NATIVE=OFF`, `GGML_AVX512=OFF`, `GGML_AVX2=ON` in the release build's CMake cache.
+  Dictation needs an AVX2 CPU. A peek doesn't take focus (only opening the notch calls
+  `gain_focus`), so the "Listening…" pill doesn't steal the window dictation types into.
+- Not checked: Linux clippy (cross-checking from Windows needs a Linux C compiler for
+  `aws-lc-sys`); `Recorder` now carries `allow(dead_code)` off Windows for that job.
+
+
+## Media controls and the mic button (2026-11-30)
+
+- `media_thread_reports_volume_and_session` (opt-in): on the dev machine the real media thread
+  found a paused session with Next enabled and the speakers at 100 %, unmuted; a refresh with
+  nothing changed sent no new report.
+- UI tests: the media row appears only when Windows reports something, the pill shows a playing
+  track (not a paused one), and volume and mute update at once. With the `dictation` feature,
+  the mic button with no model opens the Dictation page.
+- Icon font: all 34 glyphs are present (the `icons` tests) at 12.9 KB.
+- Not verified on screen; media and volume are Windows only.
+
+
+## "Hey bloop" (2026-11-30)
+
+- `wake_phrase_through_vad_and_tiny_model` (opt-in): six Windows TTS clips (two voices, padded
+  with room-level silence) went through the same VAD and tiny-model pass. All three positives
+  woke ("Hey bloop. Remind me at 6 to call Sam." gave the request "Remind me at 6 to call Sam")
+  and none of the three negatives did ("The blue jacket…", "Hey, can you pass me the salt?").
+  Each burst took about 0.7 s on 2 threads (release). The tiny model added 87 MB to the working
+  set.
+- `wake_listener_idle_cpu` (opt-in): 20 s of listening in a quiet room used 0.016 s of CPU
+  (0.08 % of one core), opened the real microphone without errors, and produced no segments.
+- Unit tests: VAD segmentation (bursts, steady hum as noise floor, long speech cut), wake-phrase
+  matching (variants, fillers, misses such as "hey blueberry pancakes"). UI tests: a wake request
+  is never sent by itself (quick commands run, other text fills the prompt), errors show, and
+  switching it on without a model explains what to do.
+- Not verified: real speech from the user's microphone (only TTS clips), noisy rooms, false-wake
+  rates over long periods, the pause behaviour on screen, Linux (not supported).
+
+### Review follow-up (2026-11-30)
+
+- A wake request now appends to a draft instead of replacing it, and leaves edit mode (UI test
+  with a draft).
+- Spoken and spaced times: "remind me at 6:30 p.m. to call Sam.", "at 6 pm", "at 7.15am" and
+  "at 630 pm" give the right time and text; "1830" without am/pm isn't a time (unit tests). A
+  seventh TTS clip, "Hey bloop, remind me at six thirty p.m. to call Sam.", came out of tiny as
+  "remind me at 630 pm to call Sam." and woke.
+- `BLOOP_WAKE_MODEL=base`: 157 MB, 1.5 s per burst, and the first positive clip lost its wake
+  phrase, which is why the wake pass is pinned to Fast (tiny: 87 MB, about 0.7 s, 7/7 clips).
+- `NowPlaying` and `Track` carry `allow(dead_code)` off Windows; Linux still unchecked locally.
+
+## Live activities and the dictation bubble (2026-12-01)
+
+Checked:
+- `cargo clippy --all-targets --features dictation -- -D warnings` and
+  `cargo build --features dictation` pass. Toolchain here: libclang from the `libclang` PyPI
+  wheel (`LIBCLANG_PATH`), CMake 4.5 and `CMAKE_GENERATOR="Visual Studio 16 2019"`, because the
+  VS 2022 install has no C++ compiler.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass
+  (default features).
+- Unit tests in `ui/live.rs`: level-to-height mapping, voice bars rising with level and peaking
+  in the middle, smoothing, the equalizer moving while playing and holding still when paused,
+  the bubble outline, and which notices get a tile.
+- The bubble waits for its window on first use: an action that arrives before `BubbleOpened`
+  doesn't mark it shown, and it appears once the window exists.
+- UI state tests: notices are tagged and looked up (and capped at six). Animation ticks run only
+  while something is live, never for the sliver, and stay still with reduce motion on. The bubble
+  shows only when dictating into another app, hides after transcription, and its window id is
+  dropped when it closes.
+
+Not checked yet:
+- On screen: the bubble and pill were not exercised in a live dictation yet.
+- The Linux cross clippy: a native dependency needs `x86_64-linux-gnu-gcc`, which isn't
+  installed here, so PR CI checks Linux. The new platform functions have no-op Linux branches. Still to check in a real run: the foreground window is unchanged after the bubble
+  shows (otherwise `type_text` refuses), placement in Notepad (real caret) and in Chrome
+  (pointer fallback), and a monitor with a different scale.
+- Screenshots of the new pill, the notification tiles and the media card.
+
+## Slides and weather (2026-12-01)
+
+Checked:
+- fmt, clippy (`-D warnings`) and all tests pass. New UI state tests:
+  - a hover-pill click opens the compact slides, and the shortcut opens the chat;
+  - peeks open what they're about;
+  - slides wrap with the arrow keys;
+  - only the open Now slide ticks the clock or fetches weather, and a fresh reading isn't
+    fetched again.
+  Library tests: location and weather parsing (errors, out-of-range values, control
+  characters), WMO code descriptions, and the long date.
+- `cargo test --lib weather -- --include-ignored` reached both live services: ipapi.co
+  returned a place, then Open-Meteo returned −1.6 °C, clear.
+- Screenshots of all three slides with the dev build (`BLOOP_DEBUG_SLIDE`, scratch data
+  folder, dark theme): Now with the clock and date, Music with a browser video playing, and
+  Controls with the six tiles. All fit the 208 px panel.
+
+Not checked:
+- The weather on screen in the app; the Now slide was captured with weather off.
+- Switching between slides and chat on screen, the light theme, and the Linux build. CI checks
+  Linux.

@@ -41,6 +41,8 @@ pub enum Event {
     /// The reply was stopped or abandoned: unpin without an "All done" peek.
     Cancelled,
     Fullscreen(bool),
+    /// Keep a peek out until released (`None`), e.g. "Listening…" while dictating.
+    Pin(Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +50,7 @@ pub struct Presence {
     state: State,
     inside: bool,
     busy: bool,
+    pinned: bool,
     hover_at: Option<Instant>,
     leave_at: Option<Instant>,
     peek_until: Option<Instant>,
@@ -73,6 +76,7 @@ impl Presence {
             state: State::Sliver,
             inside: false,
             busy: false,
+            pinned: false,
             hover_at: None,
             leave_at: None,
             peek_until: None,
@@ -101,7 +105,7 @@ impl Presence {
     /// The earliest moment a `Tick` could change something.
     pub fn next_deadline(&self) -> Option<Instant> {
         // A pinned peek can only expire after a reply event unpins it.
-        let peek = self.peek_until.filter(|_| !self.busy);
+        let peek = self.peek_until.filter(|_| !self.busy && !self.pinned);
         [self.hover_at, self.leave_at, peek]
             .into_iter()
             .flatten()
@@ -128,6 +132,14 @@ impl Presence {
             }
             Event::Tick => {}
             Event::Cancelled => self.busy = false,
+            Event::Pin(Some(message)) => {
+                self.pinned = true;
+                self.peek(message, now);
+            }
+            Event::Pin(None) => {
+                self.pinned = false;
+                self.peek_until = Some(now);
+            }
             Event::Click => {
                 if matches!(self.state, State::Hover | State::Peek) {
                     self.open();
@@ -218,6 +230,7 @@ impl Presence {
         }
         if self.state == State::Peek
             && !self.busy
+            && !self.pinned
             && self.peek_until.is_none_or(|until| now >= until)
         {
             self.peek_until = None;
@@ -388,6 +401,16 @@ mod tests {
         p.on(Event::Fullscreen(true), at(0));
         p.on(Event::Shortcut, at(100));
         assert_eq!(p.state(), State::Open);
+    }
+
+    #[test]
+    fn a_pinned_peek_stays_until_released() {
+        let mut p = Presence::default();
+        p.on(Event::Pin(Some("Listening".into())), at(0));
+        p.on(Event::Tick, at(60_000));
+        assert_eq!(p.state(), State::Peek);
+        p.on(Event::Pin(None), at(60_001));
+        assert_eq!(p.state(), State::Sliver);
     }
 
     #[test]

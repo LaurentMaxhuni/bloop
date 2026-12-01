@@ -103,12 +103,60 @@ Desktop notes:
   crown, party or wizard), shades, glasses or a monocle, a bow tie, scarf, robe or cape, and
   a body colour. **Surprise me** picks a random outfit. With reduced motion the text
   appears at once.
-- **App window.** Setup and settings live in a normal 900 × 620 window with Home, Appearance,
-  Model, Shortcut & startup and About pages. First launch walks you through setup; after that,
+- **App window.** Setup and settings live in a normal 900 × 620 window with Home, Today, Tasks, Notes,
+  Chats, Appearance, Model, Shortcut & startup, Dictation, Usage and About pages. First launch walks you through setup; after that,
   the notch's settings icon or the tray's **Settings** bring it back. Closing it leaves bloop
   running; quit from the tray. The notch opens on the monitor you're working on when you use
   the shortcut. On **Shortcut & startup**, type a shortcut or click **Record** and press it
   (Ctrl, Alt or Super plus a key); Enter or Esc saves it.
+- **Reminders, to-dos and notes from the notch.** Type `remind me at 6 to call Sam`,
+  `remind me in 20 minutes to check the oven`, `remind me tomorrow at 9am to …`, `todo buy milk`
+  or `note the wifi code is 1234` and press Enter. bloop handles these itself (they never go to a
+  model) and confirms in the pill. When a reminder is due the notch peeks out with it (while a
+  fullscreen app is up it waits, like other peeks). Anything ending in `?` is always a question
+  for the model. A bare `at 6` means whichever of 6:00 and 18:00 comes next.
+- **Today, Tasks and Notes pages.** **Today** shows the day's plan (overdue first, then timed
+  items, then undated to-dos), your habits with streaks, and a focus timer (25, 50 or 15 minutes;
+  `focus` or `focus for 40 minutes` in the notch starts one; the notch peeks when it ends).
+  **Tasks** adds to-dos with an optional time (`6pm`, `in 20m`, `tomorrow 9am`) and offers
+  **Snooze 10m** on fired reminders. **Notes** adds, edits and deletes notes. All of it lives in
+  bloop's SQLite file.
+- **Slides.** Hover the notch and click the pill to open three slides: **Now** (the time,
+  date, the next reminder or focus session, and optionally the weather), **Music** (what's
+  playing, with transport and volume) and **Controls** (focus timer, dictate, "Hey bloop",
+  theme, settings, chat). Switch with the dots, the mouse wheel or the arrow keys. The chat
+  opens from the chat button, the shortcut or "Hey bloop", and its header has a button back to
+  the slides.
+- **Music and volume.** When an app is playing media (Spotify, a browser tab, anything that
+  shows in Windows' media overlay), the open notch shows the track with previous, play/pause
+  and next, plus a mute button and volume slider for your speakers. While something plays,
+  hovering the notch shows the track in the pill with a little equalizer. Windows only.
+- **Dictation.** The mic button under the prompt dictates into it; the first time, it opens
+  the Dictation page to download a speech model. On the **Dictation** page, pick a speech model and press **Download** (a
+  one-time 75–488 MB download from the whisper.cpp project on Hugging Face, checked against a
+  pinned SHA-256). Then hold **Ctrl+Alt+D** and speak: when you let go, the text is typed where
+  your cursor is, in any app. While you speak, a small bubble with a mic and voice bars sits
+  under the text cursor (or by the mouse pointer in apps that don't report one), and the
+  notch shows the same. **Ctrl+Alt+Shift+D** puts it in bloop's prompt instead. Both
+  shortcuts can be changed or turned off, and **Hold the shortcut while speaking** can be
+  switched to tap-to-start, tap-to-stop. Speech is turned into text on this computer with
+  Whisper; nothing you say leaves it. If you switch windows before the text is ready, it goes
+  to the clipboard instead of being typed. Windows only for now; recordings stop at 2 minutes.
+- **"Hey bloop".** Off by default; switch it on at **Dictation → Hey bloop** (it uses the
+  Fast model, a one-time 75 MB download offered right there). Then say "Hey bloop, remind me at 6 to call Sam" or "Hey bloop", pause, and
+  your request. Reminders, to-dos, notes and focus run right away; anything else lands in the
+  prompt and waits for you to press Enter, so a misheard wake never sends room talk to a model.
+  It listens on this computer only. Windows shows the microphone in use while it's on, and it
+  pauses in fullscreen, while you dictate and while music plays. Costs: about 0.1 % of one core
+  in a quiet room, about 87 MB of memory for the tiny model, and roughly 0.7 s of two cores for
+  each burst of speech it checks. Windows only.
+- **Usage.** The **Usage** page in the app window shows your coding tools' limits without
+  any network request. For **Codex** it shows the 5-hour and weekly limits (percent used and
+  when each resets) from Codex's own session logs, as of its last reply. For **Claude Code**
+  it shows tokens and replies over the last 5 hours and 7 days from its transcripts; Claude
+  Code doesn't save the plan's percent on disk, so there's no percent bar for it. The page reads
+  when you open it or press **Refresh**, never in the background. `CODEX_HOME` and
+  `CLAUDE_CONFIG_DIR` are respected.
 - **Updates.** bloop checks GitHub Releases 30 s after start and every 6 h (switchable); a
   failed check is retried after 5 min, then less often. It checks the download's SHA-256 and
   offers "Update ready — click to restart". Setup's log is `updates\install.log` in the data
@@ -150,6 +198,12 @@ With a local model bloop works fully offline. ChatGPT, Claude Code and Codex nee
 - No analytics or telemetry. If you select ChatGPT, Bloop sends your prompt and recent chat
   context to OpenAI and protects the account session with Windows DPAPI. Other chat content
   goes to the model you configured. You can turn off the GitHub update check in Settings.
+- Weather is off by default. Turned on (Settings → Appearance → Weather), bloop asks ipapi.co
+  once for your approximate location from your IP address and keeps it in your settings, then
+  asks Open-Meteo for the current weather at most every 30 minutes, only while the notch's Now
+  slide is open.
+- The Usage page reads `~/.codex/sessions` and `~/.claude/projects` on this computer only.
+  It keeps the token and limit numbers and nothing from the transcripts, and stores nothing.
 - Prompts are limited to 8 KiB and replies to 128 KiB. Full chat keeps up to 12 recent complete
   turns within 32 KiB; the context selector can reduce this to three turns or no history.
   Interrupted replies stay visible but aren't sent back to the model.
@@ -162,6 +216,16 @@ Windows SDK.
 ```powershell
 cargo build --release
 .\target\release\bloop.exe
+```
+
+Dictation is the optional `dictation` feature (release builds turn it on). It compiles
+whisper.cpp, so it also needs CMake and LLVM (for libclang) on `PATH`, or `LIBCLANG_PATH` set:
+
+```powershell
+cargo build --release --features dictation
+# Real check: downloads the tiny model and transcribes a 16-bit PCM WAV.
+$env:BLOOP_DICTATION_WAV = 'C:\path\to\speech.wav'
+cargo test --release --features dictation --test dictation -- --ignored
 ```
 
 Checks to run before a change lands:
