@@ -262,6 +262,11 @@ pub struct Config {
     pub last_profile_id: u32,
     /// Linux tiling desktops: the user dismissed the "keep the notch on top" rule card.
     pub tiling_rule_dismissed: bool,
+    /// Weather on the notch's Now slide (opt-in: it asks two web services).
+    pub weather: bool,
+    pub weather_fahrenheit: bool,
+    /// The approximate place found from the IP address when weather was switched on.
+    pub weather_place: Option<crate::weather::Place>,
 }
 
 /// A named provider, endpoint and model to switch to from the notch.
@@ -369,6 +374,9 @@ struct ConfigFields {
     default_profile: u32,
     last_profile_id: u32,
     tiling_rule_dismissed: bool,
+    weather: bool,
+    weather_fahrenheit: bool,
+    weather_place: Option<crate::weather::Place>,
 }
 
 impl Default for ConfigFields {
@@ -402,6 +410,9 @@ impl Default for ConfigFields {
             default_profile: c.default_profile,
             last_profile_id: c.last_profile_id,
             tiling_rule_dismissed: c.tiling_rule_dismissed,
+            weather: c.weather,
+            weather_fahrenheit: c.weather_fahrenheit,
+            weather_place: c.weather_place,
         }
     }
 }
@@ -455,6 +466,9 @@ impl From<StoredConfig> for Config {
                 .fold(f.last_profile_id, u32::max),
             profiles: f.profiles,
             tiling_rule_dismissed: f.tiling_rule_dismissed,
+            weather: f.weather,
+            weather_fahrenheit: f.weather_fahrenheit,
+            weather_place: f.weather_place,
         }
     }
 }
@@ -490,6 +504,9 @@ impl Default for Config {
             default_profile: 0,
             last_profile_id: 0,
             tiling_rule_dismissed: false,
+            weather: false,
+            weather_fahrenheit: false,
+            weather_place: None,
         }
     }
 }
