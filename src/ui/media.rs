@@ -2,11 +2,18 @@
 //! overlay: Spotify, browsers, …) with previous / play-pause / next, and the speakers'
 //! volume. Updates arrive as platform events; nothing here polls.
 
-use super::{Island, Message};
-use crate::{icons::Icon, platform::MediaControl, style::MEDIUM};
+use super::{
+    Island, Message,
+    live::{Bars, eq_heights},
+};
+use crate::{
+    icons::{self, Icon},
+    platform::MediaControl,
+    style::{self, MEDIUM, Variant},
+};
 use iced::{
-    Alignment, Element, Length, Task,
-    widget::{Space, column, row, slider, text},
+    Alignment, Element, Length, Task, Theme,
+    widget::{button, canvas, column, container, row, slider, text},
 };
 
 impl Island {
@@ -41,86 +48,135 @@ impl Island {
         })
     }
 
-    /// Now playing and volume, above the chat. Empty when Windows reports neither.
+    /// Now playing and volume, above the chat, as a card: an artwork tile (a live
+    /// equalizer while music plays), the track, transport buttons and a volume row.
+    /// `None` when Windows reports neither a track nor speakers.
     pub(super) fn media_row(&self) -> Option<Element<'_, Message>> {
         let t = self.tokens();
         let np = &self.now_playing;
         if np.track.is_none() && np.volume.is_none() {
             return None;
         }
-        let mut line = row![].spacing(4).align_y(Alignment::Center);
-        match &np.track {
-            Some(track) => {
-                line = line.push(
+        let mut card = column![].spacing(10);
+        if let Some(track) = &np.track {
+            // A still equalizer: animating the open panel would rebuild the chat 30 times a
+            // second (see `live_animating`).
+            let art = container(
+                canvas(Bars {
+                    heights: eq_heights(0.0, 4, false),
+                    color: t.primary_foreground,
+                })
+                .width(22)
+                .height(20),
+            )
+            .center(40)
+            .style(move |_: &Theme| container::Style {
+                background: Some(t.primary.into()),
+                border: iced::Border {
+                    radius: 10.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let control = |icon: Icon, word, tip, enabled: bool, c, size: f32| {
+                let label: Element<'_, Message> = if self.icons_ready {
+                    text(icon.codepoint().to_string())
+                        .font(icons::FONT)
+                        .size(size)
+                        .into()
+                } else {
+                    text(word).size(12).into()
+                };
+                let button = button(container(label).center(size + 14.0))
+                    .padding(0)
+                    .style(style::btn(t, Variant::Ghost))
+                    .on_press_maybe(enabled.then_some(Message::Media(c)));
+                self.tip(button, tip)
+            };
+            let (play_icon, play_word) = if track.playing {
+                (Icon::Pause, "Pause")
+            } else {
+                (Icon::Play, "Play")
+            };
+            card = card.push(
+                row![
+                    art,
                     column![
                         text(track.title.as_str())
-                            .size(13)
+                            .size(14)
                             .font(MEDIUM)
                             .wrapping(text::Wrapping::None),
                         text(track.artist.as_str())
-                            .size(11)
+                            .size(12)
                             .color(t.muted_foreground)
                             .wrapping(text::Wrapping::None),
                     ]
+                    .spacing(2)
                     .width(Length::Fill)
                     .clip(true),
-                );
-                let control = |icon, word, tip, enabled: bool, c| {
-                    self.small_button_maybe(icon, word, tip, enabled.then_some(Message::Media(c)))
-                };
-                line = line
-                    .push(control(
+                    control(
                         Icon::SkipBack,
                         "Prev",
                         "Previous",
                         track.can_previous,
                         MediaControl::Previous,
-                    ))
-                    .push(control(
-                        if track.playing {
-                            Icon::Pause
-                        } else {
-                            Icon::Play
-                        },
-                        if track.playing { "Pause" } else { "Play" },
-                        if track.playing { "Pause" } else { "Play" },
+                        15.0,
+                    ),
+                    control(
+                        play_icon,
+                        play_word,
+                        play_word,
                         track.can_toggle,
                         MediaControl::TogglePlay,
-                    ))
-                    .push(control(
+                        20.0,
+                    ),
+                    control(
                         Icon::SkipForward,
                         "Next",
                         "Next",
                         track.can_next,
                         MediaControl::Next,
-                    ));
-            }
-            None => {
-                line = line.push(
-                    text("Nothing playing")
-                        .size(12)
-                        .color(t.muted_foreground)
-                        .width(Length::Fill),
-                );
-            }
+                        15.0,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
         }
         if let Some((level, muted)) = np.volume {
-            line = line
-                .push(Space::new().width(6))
-                .push(self.small_button_maybe(
-                    if muted { Icon::VolumeX } else { Icon::Volume },
-                    if muted { "Unmute" } else { "Mute" },
-                    if muted { "Unmute" } else { "Mute" },
-                    Some(Message::Media(MediaControl::ToggleMute)),
-                ))
-                .push(
+            card = card.push(
+                row![
+                    self.small_button_maybe(
+                        if muted { Icon::VolumeX } else { Icon::Volume },
+                        if muted { "Unmute" } else { "Mute" },
+                        if muted { "Unmute" } else { "Mute" },
+                        Some(Message::Media(MediaControl::ToggleMute)),
+                    ),
                     slider(0.0..=1.0, level, |v| {
                         Message::Media(MediaControl::SetVolume(v))
                     })
                     .step(0.02_f32)
-                    .width(90),
-                );
+                    .width(Length::Fill),
+                    text(if muted {
+                        "Muted".to_owned()
+                    } else {
+                        format!("{:.0}%", level * 100.0)
+                    })
+                    .size(11)
+                    .color(t.muted_foreground)
+                    .width(40)
+                    .align_x(iced::alignment::Horizontal::Right),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
         }
-        Some(line.into())
+        Some(
+            container(card)
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(style::card(t, t.secondary))
+                .into(),
+        )
     }
 }
