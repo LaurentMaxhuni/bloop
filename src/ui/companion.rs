@@ -55,6 +55,11 @@ pub struct State {
     /// The local midnight of the day `data` was loaded for: habits' "done today" and streaks
     /// belong to that day, so a new day reloads them.
     pub(super) loaded_day: Option<i64>,
+    /// Changes and reloads run one at a time, in order, so an older snapshot can never land
+    /// after a newer one. `None` is a reload.
+    queue: std::collections::VecDeque<Option<Change>>,
+    /// A change or load is running; its `Loaded` starts the next one.
+    pub(super) running: bool,
     pub task_input: String,
     pub due_input: String,
     pub note_input: String,
@@ -102,12 +107,32 @@ impl Island {
         if self.companion_is_stale() {
             // Not stale again until this load lands.
             self.companion.loaded_day = None;
-            return load(self.db_path.clone());
+            return self.companion_enqueue(None);
         }
         Task::none()
     }
 
     fn companion_apply(&mut self, change: Change) -> Task<Message> {
+        self.companion_enqueue(Some(change))
+    }
+
+    /// Queues a change (or, with `None`, a reload) and starts it if nothing is running.
+    pub(super) fn companion_enqueue(&mut self, op: Option<Change>) -> Task<Message> {
+        self.companion.queue.push_back(op);
+        self.companion_next()
+    }
+
+    fn companion_next(&mut self) -> Task<Message> {
+        if self.companion.running {
+            return Task::none();
+        }
+        let Some(op) = self.companion.queue.pop_front() else {
+            return Task::none();
+        };
+        self.companion.running = true;
+        let Some(change) = op else {
+            return load(self.db_path.clone());
+        };
         let path = self.db_path.clone();
         Task::perform(
             async move {
@@ -120,6 +145,26 @@ impl Island {
             },
             |result| Message::Companion(Action::Loaded(result)),
         )
+    }
+
+    fn companion_loaded(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::Loaded(Ok(data)) => {
+                let c = &mut self.companion;
+                c.data = data;
+                c.loaded_day = Some(companion::day_start(now(), offset()));
+                c.error.clear();
+                // Reminders that came due while bloop wasn't running fire now.
+                self.update(Message::Companion(Action::ReminderTimer(
+                    self.companion.reminder_gen,
+                )))
+            }
+            Action::Loaded(Err(error)) => {
+                self.companion.error = error;
+                Task::none()
+            }
+            _ => Task::none(),
+        }
     }
 
     /// Restarts the reminder sleep for the earliest reminder not yet shown.
@@ -165,18 +210,17 @@ impl Island {
         if matches!(action, Action::Apply(Change::ToggleHabit(_))) && self.companion_is_stale() {
             return self.refresh_companion_day();
         }
+        if let Action::Loaded(_) = action {
+            // The running change or load finished: the next queued one may start.
+            self.companion.running = false;
+            let next = self.companion_next();
+            let this = self.companion_loaded(action);
+            return Task::batch([this, next]);
+        }
         let c = &mut self.companion;
         match action {
-            Action::Loaded(Ok(data)) => {
-                c.data = data;
-                c.loaded_day = Some(companion::day_start(now(), offset()));
-                c.error.clear();
-                // Reminders that came due while bloop wasn't running fire now.
-                return self.update(Message::Companion(Action::ReminderTimer(
-                    self.companion.reminder_gen,
-                )));
-            }
-            Action::Loaded(Err(error)) => c.error = error,
+            // Handled above.
+            Action::Loaded(_) => {}
             Action::Apply(change) => return self.companion_apply(change),
             Action::ReminderTimer(generation) => {
                 if generation != c.reminder_gen {

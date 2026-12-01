@@ -461,7 +461,7 @@ impl Island {
     pub fn new(launch: Launch) -> (Self, Task<Message>) {
         let path = storage::data_path();
         let load_path = path.clone();
-        let state = Self {
+        let mut state = Self {
             config: Config::default(),
             draft_config: Config::default(),
             instructions_editor: text_editor::Content::new(),
@@ -564,6 +564,8 @@ impl Island {
             chatgpt_models: Vec::new(),
             system_light: platform::light_theme_system(),
         };
+        // The startup load counts as the companion's running operation (see its queue).
+        state.companion.running = true;
         let companion_load = companion::load(state.db_path.clone());
         (
             state,
@@ -3801,6 +3803,29 @@ mod tests {
             app.slides.weather_busy,
             "fetches without asking for the place again"
         );
+    }
+
+    #[test]
+    fn companion_changes_run_one_at_a_time_in_order() {
+        let mut app = ready();
+        assert!(app.companion.running, "the startup load is running");
+        let loaded = || Message::Companion(companion::Action::Loaded(Ok(Default::default())));
+        let _ = app.update(loaded());
+        assert!(!app.companion.running);
+        for name in ["walk", "read"] {
+            let _ = app.update(Message::Companion(companion::Action::Apply(
+                bloop::companion::Change::AddHabit(name.into()),
+            )));
+        }
+        assert!(app.companion.running);
+        // The first result starts the queued second change instead of racing it.
+        let _ = app.update(loaded());
+        assert!(
+            app.companion.running,
+            "the second change runs after the first"
+        );
+        let _ = app.update(loaded());
+        assert!(!app.companion.running);
     }
 
     #[test]
