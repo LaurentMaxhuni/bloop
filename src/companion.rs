@@ -324,7 +324,12 @@ fn parse_clock(word: &str) -> Option<(i64, i64, Meridiem)> {
         Some(_) => return None,
         // "630pm" (how speech-to-text often writes 6:30 p.m.); only with am/pm, so a bare
         // "1830" or a year isn't read as a time.
-        None if meridiem != Meridiem::None && (3..=4).contains(&digits.len()) => {
+        // ASCII digits only: `split_at` below cuts by byte, and a full-width digit would
+        // split a character.
+        None if meridiem != Meridiem::None
+            && (3..=4).contains(&digits.len())
+            && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
             let (h, m) = digits.split_at(digits.len() - 2);
             (h.parse().ok()?, m.parse().ok()?)
         }
@@ -722,6 +727,14 @@ mod tests {
 
     fn local(h: i64, m: i64, day_offset: i64) -> i64 {
         day_start(now(), OFFSET) + day_offset * DAY + h * 3600 + m * 60
+    }
+
+    #[test]
+    fn non_ascii_clock_digits_are_rejected_not_a_panic() {
+        for word in ["１pm", "１２pm", "6３0pm", "٦pm", "ß30pm"] {
+            assert_eq!(parse_clock(word), None, "{word}");
+        }
+        assert_eq!(parse_clock("630pm"), Some((6, 30, Meridiem::Pm)));
     }
 
     #[test]
