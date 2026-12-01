@@ -3604,6 +3604,32 @@ mod tests {
     }
 
     #[test]
+    fn live_activities_tick_only_while_something_is_live() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        assert!(!app.live_animating(), "idle sliver draws nothing");
+        app.now_playing.track = Some(platform::Track {
+            title: "Song".into(),
+            playing: true,
+            ..Default::default()
+        });
+        assert!(!app.live_animating(), "the sliver never animates");
+        let _ = app.present(Event::CursorEntered);
+        let _ = app.present_at(Event::Tick, Instant::now() + Duration::from_secs(1));
+        assert_eq!(app.presence.shape(), Shape::Compact);
+        assert!(app.live_animating(), "equalizer on the hover pill");
+        assert!(app.live_pill().is_some());
+        app.now_playing.track.as_mut().unwrap().playing = false;
+        assert!(!app.live_animating(), "paused music is still");
+        app.dictation.phase = dictation::Phase::Listening;
+        assert!(app.live_animating());
+        assert!(app.live_pill().is_some(), "dictation takes over the pill");
+        app.config.reduce_motion = ReduceMotion::On;
+        app.dictation.phase = dictation::Phase::Transcribing;
+        assert!(!app.live_animating(), "reduce motion keeps the dots still");
+    }
+
+    #[test]
     fn dictation_bubble_waits_for_its_window_on_first_use() {
         let mut app = ready();
         app.dictation.phase = dictation::Phase::Starting;

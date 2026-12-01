@@ -89,6 +89,22 @@ pub fn voice_heights(level: f32, t: f32, n: usize, still: bool) -> Vec<f32> {
         .collect()
 }
 
+/// An equalizer for music: each bar bounces on its own two sines. Paused (or reduce
+/// motion) rests every bar at a low, even height.
+pub fn eq_heights(t: f32, n: usize, playing: bool) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            if !playing {
+                return FLOOR + 0.1;
+            }
+            let i = i as f32;
+            let a = (t * (5.1 + i * 0.9) + i * 2.3).sin() * 0.5 + 0.5;
+            let b = (t * (8.3 - i * 0.7) + i * 0.7).sin() * 0.5 + 0.5;
+            (0.22 + 0.78 * (a * 0.6 + b * 0.4)).clamp(FLOOR, 1.0)
+        })
+        .collect()
+}
+
 /// Rounded vertical bars, centred on the canvas's middle line.
 pub struct Bars {
     pub heights: Vec<f32>,
@@ -357,7 +373,7 @@ pub fn pill_outline(size: Size) -> Vec<(f32, f32)> {
 
 // --- The notch's side of it -------------------------------------------------------------
 
-use super::{Island, Message, PILL_CHAR, PILL_TEXT, SHOULDER, fit_line};
+use super::{Island, Message, PILL_CHAR, PILL_TEXT, SHOULDER, UpdateState, fit_line};
 use crate::presence::{Event, Shape};
 use iced::{
     Alignment, Element, Length, Padding, Task,
@@ -408,8 +424,12 @@ impl Island {
         self.now.saturating_duration_since(self.born).as_secs_f32()
     }
 
-    /// Whether a live activity needs animation frames: the dictation pill or bubble.
-    /// Never for the sliver.
+    fn playing(&self) -> bool {
+        self.now_playing.track.as_ref().is_some_and(|t| t.playing)
+    }
+
+    /// Whether a live activity needs animation frames: the dictation pill or bubble, or the
+    /// equalizer on a visible pill. Never for the sliver.
     pub(super) fn live_animating(&self) -> bool {
         use super::dictation::Phase;
         if self.reduce_motion() {
@@ -419,7 +439,11 @@ impl Island {
         if self.dictation.phase != Phase::Idle {
             return true;
         }
-        false
+        // Only the pill's equalizer moves: animating the open panel would rebuild the whole
+        // chat 30 times a second, so the panel's artwork tile stays still.
+        self.presence.shape() == Shape::Compact
+            && self.presence.message().is_none()
+            && self.playing()
     }
 
     /// Reads the microphone on an animation tick.
@@ -493,18 +517,47 @@ impl Island {
                     .align_y(Alignment::Center)
                     .into()
             }
-            Phase::Idle => {
-                let message = message?;
-                let notice = self.notice_for(message);
-                notice.tint()?;
-                row![
-                    draw(Tile { notice }).width(22).height(22),
-                    words(message, 22.0),
-                ]
-                .spacing(9)
-                .align_y(Alignment::Center)
-                .into()
-            }
+            Phase::Idle => match message {
+                Some(message) => {
+                    let notice = self.notice_for(message);
+                    notice.tint()?;
+                    row![
+                        draw(Tile { notice }).width(22).height(22),
+                        words(message, 22.0),
+                    ]
+                    .spacing(9)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
+                None => {
+                    let track = self.now_playing.track.as_ref().filter(|t| t.playing)?;
+                    let quiet = self.status.is_empty()
+                        && self.storage_warning.is_empty()
+                        && self.desktop_warning.is_empty()
+                        && !matches!(self.update_state, UpdateState::Ready(..));
+                    if !quiet {
+                        return None;
+                    }
+                    let line = if track.artist.is_empty() {
+                        track.title.clone()
+                    } else {
+                        format!("{} · {}", track.title, track.artist)
+                    };
+                    row![
+                        self.mascot(26.0),
+                        words(&line, 52.0),
+                        draw(Bars {
+                            heights: eq_heights(self.seconds(), 4, !still),
+                            color: t.primary,
+                        })
+                        .width(20)
+                        .height(14),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
+            },
         };
         Some(content)
     }
@@ -597,6 +650,16 @@ mod tests {
         let down = smooth_level(0.1, 0.0);
         assert!(down > 0.07, "{down}");
         assert_eq!(smooth_level(0.2, f32::NAN), 0.2 * 0.82);
+    }
+
+    #[test]
+    fn equalizer_moves_while_playing_and_rests_when_paused() {
+        let a = eq_heights(0.0, 4, true);
+        let b = eq_heights(0.25, 4, true);
+        assert_ne!(a, b, "bars move over time");
+        assert!(a.iter().chain(&b).all(|h| (FLOOR..=1.0).contains(h)));
+        let paused = eq_heights(0.0, 4, false);
+        assert_eq!(paused, eq_heights(9.0, 4, false), "paused bars hold still");
     }
 
     #[test]
