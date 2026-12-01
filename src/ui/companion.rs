@@ -52,6 +52,9 @@ pub struct State {
     focus_gen: u64,
     /// Unix seconds the running focus session ends.
     pub focus_until: Option<i64>,
+    /// The local midnight of the day `data` was loaded for: habits' "done today" and streaks
+    /// belong to that day, so a new day reloads them.
+    pub(super) loaded_day: Option<i64>,
     pub task_input: String,
     pub due_input: String,
     pub note_input: String,
@@ -86,6 +89,24 @@ pub fn load(path: Option<PathBuf>) -> Task<Message> {
 }
 
 impl Island {
+    /// The data was loaded on an earlier local day.
+    fn companion_is_stale(&self) -> bool {
+        self.companion
+            .loaded_day
+            .is_some_and(|day| day != companion::day_start(now(), offset()))
+    }
+
+    /// Reloads the companion data if the local day changed since it was loaded (bloop left
+    /// running overnight), so habits and streaks belong to today.
+    pub(super) fn refresh_companion_day(&mut self) -> Task<Message> {
+        if self.companion_is_stale() {
+            // Not stale again until this load lands.
+            self.companion.loaded_day = None;
+            return load(self.db_path.clone());
+        }
+        Task::none()
+    }
+
     fn companion_apply(&mut self, change: Change) -> Task<Message> {
         let path = self.db_path.clone();
         Task::perform(
@@ -140,10 +161,15 @@ impl Island {
     }
 
     pub(super) fn companion_action(&mut self, action: Action) -> Task<Message> {
+        // A habit ticked on yesterday's data would record today instead: reload first.
+        if matches!(action, Action::Apply(Change::ToggleHabit(_))) && self.companion_is_stale() {
+            return self.refresh_companion_day();
+        }
         let c = &mut self.companion;
         match action {
             Action::Loaded(Ok(data)) => {
                 c.data = data;
+                c.loaded_day = Some(companion::day_start(now(), offset()));
                 c.error.clear();
                 // Reminders that came due while bloop wasn't running fire now.
                 return self.update(Message::Companion(Action::ReminderTimer(

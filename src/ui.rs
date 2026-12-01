@@ -1044,7 +1044,10 @@ impl Island {
             Message::Cursor(_, false) => return self.present(Event::CursorLeft),
             Message::Focus(_, true) => {}
             Message::Focus(_, false) => return self.present(Event::FocusLost),
-            Message::OpenWindow => return self.open_app_window(),
+            Message::OpenWindow => {
+                let day = self.refresh_companion_day();
+                return Task::batch([self.open_app_window(), day]);
+            }
             Message::CloseRequested(id) => {
                 if self.app_window == Some(id) {
                     self.app_window = None;
@@ -1782,6 +1785,7 @@ impl Island {
                 if entering_usage {
                     return self.update(Message::RefreshUsage);
                 }
+                return self.refresh_companion_day();
             }
             Message::Companion(action) => return self.companion_action(action),
             Message::Dictation(action) => {
@@ -3742,6 +3746,29 @@ mod tests {
         // Closed: no clock.
         let _ = app.update(Message::Toggle);
         assert!(!app.clock_ticking());
+    }
+
+    #[test]
+    fn a_new_day_reloads_habits_before_they_are_shown_or_ticked() {
+        let mut app = ready();
+        let today =
+            bloop::companion::day_start(bloop::model::unix_seconds(), platform::utc_offset_secs());
+        app.companion.loaded_day = Some(today);
+        let _ = app.update(Message::ShowPage(AppPage::Today));
+        assert_eq!(app.companion.loaded_day, Some(today), "same day: no reload");
+        // Left running overnight: opening a page asks for today's data.
+        app.companion.loaded_day = Some(today - 86_400);
+        let _ = app.update(Message::ShowPage(AppPage::Today));
+        assert_eq!(app.companion.loaded_day, None, "reload requested");
+        // A tick on yesterday's data reloads instead of recording today.
+        app.companion.loaded_day = Some(today - 86_400);
+        let _ = app.update(Message::Companion(companion::Action::Apply(
+            bloop::companion::Change::ToggleHabit(1),
+        )));
+        let _ = app.update(Message::Companion(companion::Action::Loaded(Ok(
+            Default::default(),
+        ))));
+        assert_eq!(app.companion.loaded_day, Some(today));
     }
 
     #[test]
