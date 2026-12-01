@@ -2,7 +2,7 @@
 //! prompt), hold-to-talk or tap-to-toggle, the Dictation settings page and the model
 //! download. Recording, transcription and typing run off the UI thread.
 
-use super::{Island, Message, field};
+use super::{Island, Message, field, live};
 use crate::{icons::Icon, platform, presence::Event, style::Variant};
 use bloop::dictation::{self, Model};
 use iced::{
@@ -96,6 +96,15 @@ pub struct State {
     /// A hold-to-talk release that arrived while the microphone was still opening.
     pub(super) stop_requested: bool,
     recorder: Arc<Mutex<Option<platform::Recorder>>>,
+    /// How loud the microphone is, written by the recording thread.
+    pub(super) level: platform::MicLevel,
+    /// `level` smoothed on animation ticks, for the bars and the orb.
+    pub(super) smoothed: f32,
+    /// The bubble by the text cursor (created on first use, then hidden and reused).
+    pub(super) bubble: Option<iced::window::Id>,
+    pub(super) bubble_shown: bool,
+    /// The bubble's window exists (its `BubbleOpened` arrived), so it can be shown.
+    pub(super) bubble_ready: bool,
     pub download: Option<f32>,
     pub notice: String,
     pub error: String,
@@ -115,6 +124,57 @@ impl Island {
     }
 
     pub(super) fn dictation_action(&mut self, action: Action) -> Task<Message> {
+        let step = self.dictation_step(action);
+        let bubble = self.sync_bubble();
+        Task::batch([step, bubble])
+    }
+
+    /// Shows the bubble by the text cursor while dictating into another app (listening or
+    /// transcribing), and hides it otherwise. The window is made once, hidden and reused.
+    fn sync_bubble(&mut self) -> Task<Message> {
+        let d = &mut self.dictation;
+        let want = !d.prompt && matches!(d.phase, Phase::Listening | Phase::Transcribing);
+        if want == d.bubble_shown {
+            return Task::none();
+        }
+        let Some(id) = d.bubble else {
+            if !want {
+                return Task::none();
+            }
+            let (id, open) = iced::window::open(bubble_settings());
+            d.bubble = Some(id);
+            return open.map(Message::BubbleOpened);
+        };
+        if !d.bubble_ready {
+            // Still being created; `bubble_opened` syncs again.
+            return Task::none();
+        }
+        d.bubble_shown = want;
+        if want {
+            let target = d.window;
+            let outline = live::pill_outline(live::BUBBLE);
+            // Shown first, then cut: the caret's screen may have another scale.
+            iced::window::run(id, move |w| {
+                platform::show_bubble(w, target);
+                platform::shape(w, &outline);
+            })
+            .discard()
+        } else {
+            iced::window::run(id, platform::hide_bubble).discard()
+        }
+    }
+
+    pub(super) fn bubble_opened(&mut self, id: iced::window::Id) -> Task<Message> {
+        if self.dictation.bubble != Some(id) {
+            return Task::none();
+        }
+        self.dictation.bubble_ready = true;
+        let prepare = iced::window::run(id, platform::prepare_bubble).discard();
+        let show = self.sync_bubble();
+        prepare.chain(show)
+    }
+
+    fn dictation_step(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::MicButton => {
                 return match self.dictation.phase {
@@ -318,9 +378,10 @@ impl Island {
         d.stop_requested = false;
         d.window = platform::foreground_window();
         let slot = d.recorder.clone();
+        let level = d.level.clone();
         Task::perform(
             off_thread(move || {
-                let recorder = platform::Recorder::start()?;
+                let recorder = platform::Recorder::start(level)?;
                 *slot.lock().unwrap() = Some(recorder);
                 Ok(())
             }),
@@ -501,4 +562,24 @@ impl Island {
         ))
         .into()
     }
+}
+
+/// The dictation bubble's window: small, borderless, hidden until placed by the caret.
+fn bubble_settings() -> iced::window::Settings {
+    #[allow(unused_mut)]
+    let mut settings = iced::window::Settings {
+        size: live::BUBBLE,
+        visible: false,
+        decorations: false,
+        transparent: true,
+        resizable: false,
+        level: iced::window::Level::AlwaysOnTop,
+        exit_on_close_request: false,
+        ..Default::default()
+    };
+    #[cfg(windows)]
+    {
+        settings.platform_specific.skip_taskbar = true;
+    }
+    settings
 }

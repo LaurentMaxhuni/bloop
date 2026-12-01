@@ -4,6 +4,7 @@ mod companion;
 mod dashboard;
 mod dictation;
 mod jobs;
+mod live;
 mod media;
 mod onboarding;
 mod rich;
@@ -146,6 +147,8 @@ pub enum Message {
     ShowDictationSetup,
     /// Media keys and volume from the notch.
     Media(platform::MediaControl),
+    /// The dictation bubble's window exists; make it a no-activate overlay.
+    BubbleOpened(window::Id),
     /// "Hey bloop" on or off, and what the listener heard.
     Wake(wake::Action),
     /// Re-read the coding tools' usage files (Usage page).
@@ -810,9 +813,10 @@ impl Island {
             // Redraw-synced frames, only while the notch is moving.
             events.push(window::frames().map(Message::Frame));
         }
-        if self.needs_mascot_clock() {
+        let live = self.live_animating();
+        if live || self.needs_mascot_clock() {
             let blinking = self.blink_until.is_some_and(|until| self.now < until);
-            if self.mood().animated() || blinking {
+            if live || self.mood().animated() || blinking {
                 events.push(iced::time::every(Duration::from_millis(33)).map(Message::Tick));
             } else {
                 // At rest: one cheap wake-up every few seconds for a blink / nap check.
@@ -860,6 +864,7 @@ impl Island {
             }
             Message::Tick(now) => {
                 self.now = now;
+                self.sample_level();
                 if self.reaction.is_some_and(|(_, _, until)| now >= until) {
                     self.reaction = None;
                 }
@@ -1009,6 +1014,12 @@ impl Island {
                 }
             }
             Message::WindowClosed(id) => {
+                if self.dictation.bubble == Some(id) {
+                    self.dictation.bubble = None;
+                    self.dictation.bubble_shown = false;
+                    self.dictation.bubble_ready = false;
+                    return Task::none();
+                }
                 if self.app_window == Some(id) {
                     self.app_window = None;
                     self.recording = None;
@@ -1724,6 +1735,7 @@ impl Island {
             }
             Message::Wake(action) => return self.wake_action(action),
             Message::Media(control) => return self.media_control(control),
+            Message::BubbleOpened(id) => return self.bubble_opened(id),
             Message::ShowDictationSetup => {
                 self.page = AppPage::Dictation;
                 let window = self.open_app_window();
@@ -2676,6 +2688,9 @@ impl Island {
         if self.app_window == Some(id) {
             return self.app_view();
         }
+        if self.dictation.bubble == Some(id) {
+            return self.overlay_view();
+        }
         self.notch_view()
     }
 
@@ -2788,6 +2803,20 @@ impl Island {
     /// wrapping past the pill's bottom.
     fn pill_content(&self) -> Element<'_, Message> {
         let t = self.tokens();
+        if let Some(live) = self.live_pill() {
+            return button(live)
+                .on_press(Message::OpenClick)
+                .style(style::btn(t, Variant::Bare))
+                .padding(Padding {
+                    top: 3.0,
+                    bottom: 7.0,
+                    left: SHOULDER + 10.0,
+                    right: SHOULDER + 16.0,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
         let status = self.pill_status();
         let wordmark = self.presence.message().is_none();
         let chars = pill_chars(self.size_for(Shape::Compact).width, wordmark);
@@ -3549,6 +3578,50 @@ mod tests {
         // Tests don't run as an AppImage; behave like a copy that can install updates.
         app.can_self_update = || true;
         app
+    }
+
+    #[test]
+    fn dictation_bubble_waits_for_its_window_on_first_use() {
+        let mut app = ready();
+        app.dictation.phase = dictation::Phase::Starting;
+        let _ = app.update(Message::Dictation(dictation::Action::Started(Ok(()))));
+        let id = app
+            .dictation
+            .bubble
+            .expect("the bubble window is being made");
+        // Another action before the window exists must not mark it shown.
+        let _ = app.update(Message::Dictation(dictation::Action::Hotkey {
+            prompt: true,
+            pressed: true,
+        }));
+        assert!(!app.dictation.bubble_shown);
+        let _ = app.update(Message::BubbleOpened(id));
+        assert!(app.dictation.bubble_shown, "shown once its window exists");
+    }
+
+    #[test]
+    fn dictation_bubble_shows_only_when_typing_into_another_app() {
+        let mut app = ready();
+        let bubble = window::Id::unique();
+        app.dictation.bubble = Some(bubble);
+        app.dictation.bubble_ready = true;
+        // Dictating into the prompt: the notch is already open, so no bubble.
+        app.dictation.prompt = true;
+        let _ = app.update(Message::Dictation(dictation::Action::Started(Ok(()))));
+        assert!(!app.dictation.bubble_shown);
+        // Into the app in front: shown while listening and transcribing.
+        app.dictation.phase = dictation::Phase::Starting;
+        app.dictation.prompt = false;
+        let _ = app.update(Message::Dictation(dictation::Action::Started(Ok(()))));
+        assert!(app.dictation.bubble_shown);
+        assert_eq!(app.view(bubble).as_widget().size().width, Length::Fill);
+        app.dictation.phase = dictation::Phase::Transcribing;
+        let _ = app.update(Message::Dictation(dictation::Action::Transcribed(Ok(
+            String::new(),
+        ))));
+        assert!(!app.dictation.bubble_shown, "hidden once the words are in");
+        let _ = app.update(Message::WindowClosed(bubble));
+        assert_eq!(app.dictation.bubble, None);
     }
 
     #[test]

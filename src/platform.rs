@@ -1782,6 +1782,34 @@ fn set_volume(level: Option<f32>, mute: Option<bool>) {
     }
 }
 
+/// How loud the microphone is right now, shared between the recording thread (which
+/// writes the RMS of each packet) and the UI (which reads it on its animation ticks).
+#[derive(Debug, Clone, Default)]
+pub struct MicLevel(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl MicLevel {
+    /// The latest packet's RMS, 0.0 (silence) up to about 1.0.
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn set(&self, level: f32) {
+        self.0
+            .store(level.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Records the RMS of `samples`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn measure(&self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+        self.set(power.sqrt());
+    }
+}
+
 /// A microphone recording in progress (dictation). Audio arrives as 16 kHz mono f32,
 /// converted by Windows' audio engine. Dropping it stops the recording.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1791,8 +1819,9 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Opens the default microphone and starts recording on a worker thread.
-    pub fn start() -> Result<Recorder, String> {
+    /// Opens the default microphone and starts recording on a worker thread, reporting
+    /// how loud it is to `level` as it goes.
+    pub fn start(level: MicLevel) -> Result<Recorder, String> {
         #[cfg(windows)]
         {
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1804,10 +1833,13 @@ impl Recorder {
                     let max =
                         bloop::dictation::MAX_SECONDS * bloop::dictation::SAMPLE_RATE as usize;
                     let mut audio = Vec::with_capacity(16_000 * 10);
-                    capture(&flag, &ready_tx, &mut |samples| {
+                    let result = capture(&flag, &ready_tx, &mut |samples| {
+                        level.measure(samples);
                         audio.extend_from_slice(samples);
                         audio.len() < max
-                    })?;
+                    });
+                    level.set(0.0);
+                    result?;
                     audio.truncate(max);
                     Ok(audio)
                 })
@@ -1829,6 +1861,7 @@ impl Recorder {
         }
         #[cfg(not(windows))]
         {
+            let _ = level;
             Err("Dictation isn't supported on this platform yet.".into())
         }
     }
@@ -2073,6 +2106,160 @@ impl std::fmt::Debug for Listener {
     }
 }
 
+/// The native handle of an Iced window (Windows).
+#[cfg(windows)]
+fn hwnd_of(window: &dyn iced::window::Window) -> Option<windows::Win32::Foundation::HWND> {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
+}
+
+/// Makes the dictation bubble a tool window that never takes focus: dictated text is typed
+/// into the window in front, so the bubble must never become it.
+pub fn prepare_bubble(window: &dyn iced::window::Window) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        };
+        let Some(hwnd) = hwnd_of(window) else {
+            return;
+        };
+        // SAFETY: hwnd is the live bubble window owned by this process.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let style = (style & !(WS_EX_APPWINDOW.0 as isize))
+            | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
+        // SAFETY: as above; only extended style bits change.
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style) };
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+/// Shows the dictation bubble just under the text cursor of `target` (the window being
+/// dictated into), or by the mouse pointer when that app doesn't report a caret
+/// (Chromium, Electron and UWP apps often don't). Never activates the bubble.
+pub fn show_bubble(window: &dyn iced::window::Window, target: isize) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::{HWND, POINT, RECT},
+            Graphics::Gdi::{
+                ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+                MonitorFromPoint,
+            },
+            UI::{
+                HiDpi::GetDpiForWindow,
+                WindowsAndMessaging::{
+                    GUITHREADINFO, GetCursorPos, GetGUIThreadInfo, GetWindowRect,
+                    GetWindowThreadProcessId, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
+                    SWP_SHOWWINDOW, SetWindowPos,
+                },
+            },
+        };
+        let Some(hwnd) = hwnd_of(window) else {
+            return;
+        };
+        // SAFETY: hwnd is the live bubble window.
+        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        let gap = (6.0 * scale) as i32;
+        let caret = (|| {
+            let target = HWND(target as *mut _);
+            // SAFETY: a stale or zero handle only makes the call return 0.
+            let thread = unsafe { GetWindowThreadProcessId(target, None) };
+            if thread == 0 {
+                return None;
+            }
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `info` is a valid GUITHREADINFO with cbSize set.
+            unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+            let rect = info.rcCaret;
+            if info.hwndCaret.is_invalid() || rect.bottom <= rect.top {
+                return None;
+            }
+            let mut point = POINT {
+                x: rect.left,
+                y: rect.bottom,
+            };
+            // SAFETY: hwndCaret came from the system; `point` is a valid local.
+            unsafe { ClientToScreen(info.hwndCaret, &mut point) }
+                .as_bool()
+                .then_some(POINT {
+                    x: point.x - gap,
+                    y: point.y + gap,
+                })
+        })();
+        let point = caret.or_else(|| {
+            let mut cursor = POINT::default();
+            // SAFETY: writes the pointer position into a valid local.
+            unsafe { GetCursorPos(&mut cursor) }.ok()?;
+            // Down and to the right, like a badge on the pointer.
+            Some(POINT {
+                x: cursor.x + 3 * gap,
+                y: cursor.y + 4 * gap,
+            })
+        });
+        let Some(mut point) = point else {
+            return;
+        };
+        let mut own = RECT::default();
+        // SAFETY: writes the bubble's rect into a valid local.
+        let _ = unsafe { GetWindowRect(hwnd, &mut own) };
+        let (w, h) = (own.right - own.left, own.bottom - own.top);
+        // Keep it on the caret's screen, above the taskbar.
+        // SAFETY: plain value arguments.
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a valid MONITORINFO with cbSize set.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            let work = info.rcWork;
+            if point.y + h > work.bottom {
+                // No room below: sit above the caret line instead.
+                point.y -= h + 3 * gap;
+            }
+            point.x = point.x.clamp(work.left, (work.right - w).max(work.left));
+            point.y = point.y.clamp(work.top, (work.bottom - h).max(work.top));
+        }
+        // SAFETY: hwnd is live; NOACTIVATE keeps the foreground window where it is.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                point.x,
+                point.y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = (window, target);
+}
+
+/// Hides the dictation bubble (it is kept for next time).
+pub fn hide_bubble(window: &dyn iced::window::Window) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        if let Some(hwnd) = hwnd_of(window) {
+            // SAFETY: hwnd is the live bubble window.
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 /// The window in front, to type dictated text back into it later.
 pub fn foreground_window() -> isize {
     #[cfg(windows)]
@@ -2242,10 +2429,16 @@ mod tests {
     #[test]
     #[ignore = "opens the microphone"]
     fn microphone_records_16khz_mono() {
-        let recorder = super::Recorder::start().expect("microphone");
+        let level = super::MicLevel::default();
+        let recorder = super::Recorder::start(level.clone()).expect("microphone");
         std::thread::sleep(std::time::Duration::from_millis(1000));
         let audio = recorder.finish().expect("audio");
-        println!("samples: {}", audio.len());
+        println!("samples: {}, final level {}", audio.len(), level.get());
+        assert_eq!(
+            level.get(),
+            0.0,
+            "the level falls to silence once recording stops"
+        );
         assert!((12_000..=20_000).contains(&audio.len()), "{}", audio.len());
         assert!(audio.iter().all(|s| s.is_finite()));
     }
