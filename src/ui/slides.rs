@@ -95,11 +95,13 @@ impl Island {
         match action {
             Action::Show(slide) => {
                 self.slides.slide = slide.min(SLIDES - 1);
+                self.refresh_media();
                 return self.refresh_weather();
             }
             Action::Step(step) => {
                 let n = SLIDES as i32;
                 self.slides.slide = (self.slides.slide as i32 + step).rem_euclid(n) as usize;
+                self.refresh_media();
                 return self.refresh_weather();
             }
             Action::OpenChat => return self.set_panel(Panel::Chat),
@@ -143,6 +145,16 @@ impl Island {
             Action::RefreshLocation => return self.locate(),
         }
         Task::none()
+    }
+
+    /// Re-reads the track and volume as the Music slide comes up: a volume or mute change
+    /// made elsewhere since the last report shows correctly (no polling).
+    fn refresh_media(&self) {
+        if self.slides.slide == MUSIC
+            && let Some(controller) = &self.controller
+        {
+            controller.media(platform::MediaControl::Refresh);
+        }
     }
 
     /// Asks for the approximate place (weather switched on, or the user asked).
