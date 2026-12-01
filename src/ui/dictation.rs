@@ -2,7 +2,7 @@
 //! prompt), hold-to-talk or tap-to-toggle, the Dictation settings page and the model
 //! download. Recording, transcription and typing run off the UI thread.
 
-use super::{Island, Message, field, live};
+use super::{Island, Message, field, live, live::Notice};
 use crate::{icons::Icon, platform, presence::Event, style::Variant};
 use bloop::dictation::{self, Model};
 use iced::{
@@ -216,26 +216,26 @@ impl Island {
                 } else {
                     "Listening… press again to finish"
                 };
-                return self.present(Event::Pin(Some(words.into())));
+                return self.pin_notice(Notice::Listening, words.into());
             }
             Action::Started(Err(error)) => {
                 self.dictation.phase = Phase::Idle;
                 self.dictation.stop_requested = false;
                 self.dictation.error = error.clone();
-                return self.present(Event::Peek(error));
+                return self.notify(Notice::Error, error);
             }
             Action::Transcribed(result) => {
                 self.dictation.phase = Phase::Idle;
                 let unpin = self.present(Event::Pin(None));
                 let text = match result {
                     Ok(text) if text.is_empty() => {
-                        let peek = self.present(Event::Peek("Didn't catch that".into()));
+                        let peek = self.notify(Notice::Listening, "Didn't catch that".into());
                         return Task::batch([unpin, peek]);
                     }
                     Ok(text) => text,
                     Err(error) => {
                         self.dictation.error = error.clone();
-                        let peek = self.present(Event::Peek(error));
+                        let peek = self.notify(Notice::Error, error);
                         return Task::batch([unpin, peek]);
                     }
                 };
@@ -265,7 +265,7 @@ impl Island {
                 // Nothing is lost: the text goes to the clipboard instead.
                 let said = format!("{error} Copied it instead.");
                 self.dictation.error = said.clone();
-                let peek = self.present(Event::Peek(said));
+                let peek = self.notify(Notice::Error, said);
                 return Task::batch([iced::clipboard::write(text), peek]);
             }
             Action::Download(model) => {
@@ -364,7 +364,7 @@ impl Island {
 
     fn start_dictation(&mut self, prompt: bool) -> Task<Message> {
         if !dictation::AVAILABLE {
-            return self.present(Event::Peek("This build of bloop can't dictate.".into()));
+            return self.notify(Notice::Error, "This build of bloop can't dictate.".into());
         }
         if !self.model_ready() {
             // First use: open the page with the Download button.

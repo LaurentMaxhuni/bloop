@@ -14,6 +14,39 @@ use std::f32::consts::TAU;
 
 /// The microphone-in-use orange, as on macOS and iOS.
 pub const MIC: Color = Color::from_rgb(1.0, 0.624, 0.039);
+const GREEN: Color = Color::from_rgb(0.204, 0.78, 0.349);
+const BLUE: Color = Color::from_rgb(0.039, 0.518, 1.0);
+const RED: Color = Color::from_rgb(1.0, 0.271, 0.227);
+const PURPLE: Color = Color::from_rgb(0.749, 0.353, 0.949);
+
+/// What a notification is about; picks its icon tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Notice {
+    /// No tile: Bloop himself says it.
+    #[default]
+    Plain,
+    Reminder,
+    Done,
+    Error,
+    Update,
+    Listening,
+    Focus,
+}
+
+impl Notice {
+    /// The tile's colour; `None` for a plain message.
+    pub fn tint(self) -> Option<Color> {
+        match self {
+            Notice::Plain => None,
+            Notice::Reminder | Notice::Listening => Some(MIC),
+            Notice::Done => Some(GREEN),
+            Notice::Error => Some(RED),
+            Notice::Update => Some(BLUE),
+            Notice::Focus => Some(PURPLE),
+        }
+    }
+}
+
 /// How tall a bar is (0–1 of the available height) for a microphone RMS. Speech sits
 /// around 0.02–0.15 RMS, so the curve is steep at the bottom and saturates early.
 pub fn level_height(rms: f32) -> f32 {
@@ -214,6 +247,97 @@ impl<Message> canvas::Program<Message> for Dots {
     }
 }
 
+/// A notification's icon tile: a rounded square washed in the notice's colour, with a
+/// simple glyph drawn in it.
+pub struct Tile {
+    pub notice: Notice,
+}
+
+impl<Message> canvas::Program<Message> for Tile {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let Some(tint) = self.notice.tint() else {
+            return vec![frame.into_geometry()];
+        };
+        let side = bounds.width.min(bounds.height);
+        let origin = Point::new((bounds.width - side) / 2.0, (bounds.height - side) / 2.0);
+        frame.fill(
+            &Path::rounded_rectangle(origin, Size::new(side, side), (side * 0.3).into()),
+            Color { a: 0.2, ..tint },
+        );
+        let c = Point::new(origin.x + side / 2.0, origin.y + side / 2.0);
+        let u = side / 20.0;
+        let stroke = Stroke::default()
+            .with_width((1.8 * u).max(1.2))
+            .with_color(tint)
+            .with_line_cap(LineCap::Round);
+        let at = |x: f32, y: f32| Point::new(c.x + x * u, c.y + y * u);
+        match self.notice {
+            Notice::Plain => {}
+            Notice::Reminder => {
+                // A bell: dome, rim and clapper.
+                let bell = Path::new(|b| {
+                    b.move_to(at(-5.5, 3.5));
+                    b.line_to(at(-4.5, 2.0));
+                    b.line_to(at(-4.5, -1.5));
+                    b.bezier_curve_to(at(-4.5, -6.5), at(4.5, -6.5), at(4.5, -1.5));
+                    b.line_to(at(4.5, 2.0));
+                    b.line_to(at(5.5, 3.5));
+                    b.close();
+                });
+                frame.fill(&bell, tint);
+                frame.fill(&Path::circle(at(0.0, 5.3), 1.5 * u), tint);
+            }
+            Notice::Done => {
+                let check = Path::new(|b| {
+                    b.move_to(at(-5.0, 0.3));
+                    b.line_to(at(-1.5, 3.8));
+                    b.line_to(at(5.0, -3.5));
+                });
+                frame.stroke(&check, stroke.with_width((2.4 * u).max(1.5)));
+            }
+            Notice::Error => {
+                frame.stroke(
+                    &Path::line(at(0.0, -5.0), at(0.0, 1.5)),
+                    stroke.with_width((2.6 * u).max(1.5)),
+                );
+                frame.fill(&Path::circle(at(0.0, 5.0), 1.5 * u), tint);
+            }
+            Notice::Update => {
+                frame.stroke(&Path::line(at(0.0, -5.5), at(0.0, 3.0)), stroke);
+                let head = Path::new(|b| {
+                    b.move_to(at(-4.0, -0.5));
+                    b.line_to(at(0.0, 3.5));
+                    b.line_to(at(4.0, -0.5));
+                });
+                frame.stroke(&head, stroke);
+                frame.stroke(&Path::line(at(-5.5, 6.0), at(5.5, 6.0)), stroke);
+            }
+            Notice::Listening => mic_glyph(&mut frame, c, side * 0.62, tint),
+            Notice::Focus => {
+                // A clock face.
+                frame.stroke(&Path::circle(c, 6.2 * u), stroke);
+                let hands = Path::new(|b| {
+                    b.move_to(at(0.0, -3.6));
+                    b.line_to(at(0.0, 0.0));
+                    b.line_to(at(2.8, 1.8));
+                });
+                frame.stroke(&hands, stroke);
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
 /// The outline of a pill of `size`, as a polygon for a window region (logical units).
 pub fn pill_outline(size: Size) -> Vec<(f32, f32)> {
     let r = size.height.min(size.width) / 2.0;
@@ -234,16 +358,52 @@ pub fn pill_outline(size: Size) -> Vec<(f32, f32)> {
 // --- The notch's side of it -------------------------------------------------------------
 
 use super::{Island, Message, PILL_CHAR, PILL_TEXT, SHOULDER, fit_line};
-use crate::presence::Shape;
+use crate::presence::{Event, Shape};
 use iced::{
-    Alignment, Element, Length, Padding,
+    Alignment, Element, Length, Padding, Task,
     widget::{canvas as draw, container, row, text},
 };
+
+/// Tagged messages kept so the pill can find a message's notice; a peek can wait behind
+/// another one, so a few are remembered.
+const REMEMBERED: usize = 6;
 
 /// The dictation bubble's size (logical pixels).
 pub const BUBBLE: Size = Size::new(92.0, 34.0);
 
 impl Island {
+    /// Shows `message` as a notification with `notice`'s icon tile.
+    pub(super) fn notify(&mut self, notice: Notice, message: String) -> Task<Message> {
+        self.tag(notice, &message);
+        self.present(Event::Peek(message))
+    }
+
+    /// Keeps `message` out (see `Event::Pin`) with `notice`'s icon tile.
+    pub(super) fn pin_notice(&mut self, notice: Notice, message: String) -> Task<Message> {
+        self.tag(notice, &message);
+        self.present(Event::Pin(Some(message)))
+    }
+
+    fn tag(&mut self, notice: Notice, message: &str) {
+        self.notices.retain(|(m, _)| m != message);
+        self.notices.push((message.to_owned(), notice));
+        if self.notices.len() > REMEMBERED {
+            self.notices.remove(0);
+        }
+    }
+
+    /// The notice of the message on the pill (the presence's own "All done" is a Done).
+    pub(super) fn notice_for(&self, message: &str) -> Notice {
+        if message == "All done" {
+            return Notice::Done;
+        }
+        self.notices
+            .iter()
+            .rev()
+            .find(|(m, _)| m == message)
+            .map_or(Notice::Plain, |(_, n)| *n)
+    }
+
     fn seconds(&self) -> f32 {
         self.now.saturating_duration_since(self.born).as_secs_f32()
     }
@@ -333,7 +493,18 @@ impl Island {
                     .align_y(Alignment::Center)
                     .into()
             }
-            Phase::Idle => return None,
+            Phase::Idle => {
+                let message = message?;
+                let notice = self.notice_for(message);
+                notice.tint()?;
+                row![
+                    draw(Tile { notice }).width(22).height(22),
+                    words(message, 22.0),
+                ]
+                .spacing(9)
+                .align_y(Alignment::Center)
+                .into()
+            }
         };
         Some(content)
     }
@@ -435,6 +606,21 @@ mod tests {
         assert!(points.len() > 20);
         for (x, y) in points {
             assert!((-0.01..=96.01).contains(&x) && (-0.01..=34.01).contains(&y));
+        }
+    }
+
+    #[test]
+    fn only_plain_notices_have_no_tile() {
+        assert!(Notice::Plain.tint().is_none());
+        for notice in [
+            Notice::Reminder,
+            Notice::Done,
+            Notice::Error,
+            Notice::Update,
+            Notice::Listening,
+            Notice::Focus,
+        ] {
+            assert!(notice.tint().is_some(), "{notice:?}");
         }
     }
 }

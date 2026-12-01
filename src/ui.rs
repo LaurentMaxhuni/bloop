@@ -403,6 +403,8 @@ pub struct Island {
     dictation: dictation::State,
     /// What's playing and the volume, as Windows last reported.
     now_playing: platform::NowPlaying,
+    /// Recent notifications and the icon tile each one gets (see `live::Notice`).
+    notices: Vec<(String, live::Notice)>,
     /// "Hey bloop" listening.
     wake: wake::State,
     /// Reads the usage files; replaced in tests.
@@ -520,6 +522,7 @@ impl Island {
             companion: companion::State::default(),
             dictation: dictation::State::default(),
             now_playing: platform::NowPlaying::default(),
+            notices: Vec::new(),
             wake: wake::State::default(),
             usage_reader: usage::read,
             installer_launcher: platform::launch_installer,
@@ -1205,7 +1208,7 @@ impl Island {
                         self.status = error;
                         self.finish_reveal();
                         self.react(Mood::Mad, 2.0);
-                        let failed = self.present(Event::Peek("Reply failed".into()));
+                        let failed = self.notify(live::Notice::Error, "Reply failed".into());
                         presence = Task::batch([presence, failed]);
                     }
                 }
@@ -2419,7 +2422,7 @@ impl Island {
         }
         self.update_peek_pending = false;
         match self.ready_text() {
-            Some(text) => self.present(Event::Peek(text)),
+            Some(text) => self.notify(live::Notice::Update, text),
             None => Task::none(),
         }
     }
@@ -3578,6 +3581,26 @@ mod tests {
         // Tests don't run as an AppImage; behave like a copy that can install updates.
         app.can_self_update = || true;
         app
+    }
+
+    #[test]
+    fn notifications_keep_their_icon_and_plain_peeks_stay_plain() {
+        let mut app = ready();
+        let _ = app.notify(live::Notice::Reminder, "Reminder: stretch".into());
+        assert_eq!(app.presence.message(), Some("Reminder: stretch"));
+        assert_eq!(app.notice_for("Reminder: stretch"), live::Notice::Reminder);
+        assert!(
+            app.live_pill().is_some(),
+            "a tagged notice gets the icon pill"
+        );
+        assert_eq!(app.notice_for("All done"), live::Notice::Done);
+        assert_eq!(app.notice_for("I'm up here!"), live::Notice::Plain);
+        // Only a handful are remembered.
+        for i in 0..20 {
+            let _ = app.notify(live::Notice::Done, format!("note {i}"));
+        }
+        assert!(app.notices.len() <= 6);
+        assert_eq!(app.notice_for("Reminder: stretch"), live::Notice::Plain);
     }
 
     #[test]

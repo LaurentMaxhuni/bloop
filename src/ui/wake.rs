@@ -7,7 +7,7 @@
 //! else lands in the prompt for the user to send. Listening pauses in fullscreen, while
 //! dictating and while music plays.
 
-use super::{Island, Message, dictation::Phase};
+use super::{Island, Message, dictation::Phase, live::Notice};
 use crate::{platform, presence::Event, presence::State as Presence};
 use bloop::dictation;
 use iced::{Task, widget};
@@ -132,7 +132,7 @@ impl Island {
                 return Task::batch([save, sync]);
             }
             Action::Event(WakeEvent::Woke) => {
-                return self.present(Event::Pin(Some("Listening… what can I do?".into())));
+                return self.pin_notice(Notice::Listening, "Listening… what can I do?".into());
             }
             Action::Event(WakeEvent::Request(text)) => {
                 let unpin = self.present(Event::Pin(None));
@@ -162,13 +162,13 @@ impl Island {
             }
             Action::Event(WakeEvent::Missed) => {
                 let unpin = self.present(Event::Pin(None));
-                let peek = self.present(Event::Peek("Didn't catch that".into()));
+                let peek = self.notify(Notice::Listening, "Didn't catch that".into());
                 return Task::batch([unpin, peek]);
             }
             Action::Event(WakeEvent::Error(error)) => {
                 if self.wake.error != error {
                     self.wake.error = error.clone();
-                    return self.present(Event::Peek(format!("\"Hey bloop\": {error}")));
+                    return self.notify(Notice::Error, format!("\"Hey bloop\": {error}"));
                 }
             }
         }

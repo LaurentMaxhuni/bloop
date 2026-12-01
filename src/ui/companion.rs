@@ -4,11 +4,10 @@
 //! Reminders are event-driven: one sleep runs until the next reminder is due (at most
 //! `RECHECK` so a sleeping PC that wakes late still fires promptly), never a poll loop.
 
-use super::{Island, Message, field};
+use super::{Island, Message, field, live::Notice};
 use crate::{
     icons::Icon,
     platform,
-    presence::Event,
     style::{MEDIUM, Variant},
 };
 use bloop::companion::{self, Change, Command, Data, Task as Todo};
@@ -136,7 +135,7 @@ impl Island {
         };
         self.status = said.clone();
         let save = self.companion_apply(change);
-        let peek = self.present(Event::Peek(said));
+        let peek = self.notify(Notice::Done, said);
         Task::batch([save, peek])
     }
 
@@ -173,7 +172,7 @@ impl Island {
                 // Mark first so a reload can't fire them twice; the reload reschedules.
                 c.reminder_gen += 1;
                 let save = self.companion_apply(Change::MarkFired(ids));
-                let peek = self.present(Event::Peek(message));
+                let peek = self.notify(Notice::Reminder, message);
                 return Task::batch([save, peek]);
             }
             Action::FocusTimer(generation) => {
@@ -189,7 +188,7 @@ impl Island {
                 }
                 c.focus_until = None;
                 c.notice = "Focus session done. Take a break.".into();
-                return self.present(Event::Peek("Focus done. Take a break!".into()));
+                return self.notify(Notice::Focus, "Focus done. Take a break!".into());
             }
             Action::TaskInput(v) => c.task_input = v,
             Action::DueInput(v) => c.due_input = v,
@@ -242,7 +241,7 @@ impl Island {
                 let said = format!("Focus until {}", companion::clock(until, offset()));
                 self.status = said.clone();
                 let generation = self.companion.focus_gen;
-                let peek = self.present(Event::Peek(said));
+                let peek = self.notify(Notice::Focus, said);
                 return Task::batch([peek, focus_sleep(generation, secs)]);
             }
             Action::StopFocus => {
@@ -345,9 +344,11 @@ impl Island {
         let mut list = column![].spacing(6);
         if plan.overdue.is_empty() && plan.timed.is_empty() && plan.anytime.is_empty() {
             list = list.push(
-                text("Nothing planned. Type \"remind me at 6 to …\" or \"todo …\" in the notch.")
-                    .size(13)
-                    .color(t.muted_foreground),
+                text(
+                    "Nothing planned. Type \"remind me at 6 to â€¦\" or \"todo â€¦\" in the notch.",
+                )
+                .size(13)
+                .color(t.muted_foreground),
             );
         }
         for task in plan.overdue.iter().chain(&plan.timed).chain(&plan.anytime) {
@@ -499,7 +500,7 @@ impl Island {
                 actions,
             ]
             .spacing(8),
-            text("Tip: type \"note …\" in the notch to jot one down without opening this page.")
+            text("Tip: type \"note â€¦\" in the notch to jot one down without opening this page.")
                 .size(12)
                 .color(t.muted_foreground),
         ]
