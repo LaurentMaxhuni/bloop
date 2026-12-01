@@ -124,12 +124,14 @@ Desktop notes:
 - **Music and volume.** When an app is playing media (Spotify, a browser tab, anything that
   shows in Windows' media overlay), the open notch shows the track with previous, play/pause
   and next, plus a mute button and volume slider for your speakers. While something plays,
-  hovering the notch shows the track in the pill. Windows only.
+  hovering the notch shows the track in the pill with a little equalizer. Windows only.
 - **Dictation.** The mic button under the prompt dictates into it; the first time, it opens
   the Dictation page to download a speech model. On the **Dictation** page, pick a speech model and press **Download** (a
   one-time 75–488 MB download from the whisper.cpp project on Hugging Face, checked against a
   pinned SHA-256). Then hold **Ctrl+Alt+D** and speak: when you let go, the text is typed where
-  your cursor is, in any app. **Ctrl+Alt+Shift+D** puts it in bloop's prompt instead. Both
+  your cursor is, in any app. While you speak, a small bubble with a mic and voice bars sits
+  under the text cursor (or by the mouse pointer in apps that don't report one), and the
+  notch shows the same. **Ctrl+Alt+Shift+D** puts it in bloop's prompt instead. Both
   shortcuts can be changed or turned off, and **Hold the shortcut while speaking** can be
   switched to tap-to-start, tap-to-stop. Speech is turned into text on this computer with
   Whisper; nothing you say leaves it. If you switch windows before the text is ready, it goes
