@@ -524,16 +524,17 @@ idle"; the costs are measured and shown on the README.
   callback, feeds `dictation::Vad`, an energy detector with an adaptive noise floor, 90 ms to
   start, 300 ms pre-roll and 700 ms hangover. Speech bursts go to a channel. While paused, the
   thread parks with the microphone closed (the Windows indicator goes out); the UI unparks it.
-- **Wake thread** (`ui/wake.rs`): keeps the Fast (tiny) model loaded, ignores bursts over
+- **Wake thread** (`ui/wake.rs`; *changed 2026-12-02, see "Bloop's voice overlay"*): keeps
+  the Fast (tiny) model loaded, ignores bursts over
   4 s, and transcribes the rest on 2 threads with the initial prompt "Hey bloop." (without it,
   the tiny model hears "Hey Blue"). `dictation::wake_match` accepts a greeting (hey, hi, okay…)
   plus a short word starting with "bl", optionally after one filler word. A bare wake waits
   8 s for the next burst as the request.
 - **Safety.** A request never reaches a model by itself, since a false wake would send room
   conversation to a cloud provider. `companion::parse_command` matches run locally; anything else
-  fills the prompt and opens the notch.
+  fills the prompt and opens the notch. *Changed 2026-12-02: see "Bloop's voice overlay".*
 - **Pausing.** In fullscreen or on the lock screen (presence hidden), while dictating, and while
-  a media session is playing (lyrics). The start/stop check rides the existing 2 s fullscreen
+  a media session is playing (lyrics; *dropped 2026-12-02*). The start/stop check rides the existing 2 s fullscreen
   poll, so it adds no timer of its own.
 - Considered: openWakeWord or Porcupine (a new ONNX runtime or a proprietary key), and keeping
   Whisper running on everything (CPU). The VAD gate plus tiny Whisper reuses what dictation
@@ -598,3 +599,64 @@ reply. A click on a reminder or focus peek opens the slides.
   plumbing); a typed city with Open-Meteo's geocoder (one service fewer, more typing).
 - Debug builds accept `BLOOP_DEBUG_SLIDE=<n>` to open a slide at start, for screenshots
   without simulated input.
+
+## Bloop's voice overlay (2026-12-02)
+
+The user asked for "Hey bloop" requests to be answered by Bloop in an overlay under the notch
+(`ui/talk.rs`). He listens, repeats what he heard and thinks. Then he talks, with the reply in a
+speech bubble, and reacts (happy, laughing or mad) when it's done.
+
+- **Auto-send replaces "press Enter".** This reverses the 2026-11-30 safety rule. The guard is
+  now a cancel window: the heard request shows for `talk::SEND_AFTER` (1.4 s) with a Cancel
+  button, then goes to the chat's model. The user chose this over sending only to local
+  models or keeping Enter. Quick commands still run locally and never reach a model.
+- **When it isn't sent.** With an attachment or an edit in progress, the request fills the
+  prompt as before. A draft in the prompt is kept. The request goes through `send_prompt` like
+  a typed one, so the profile, destination and validation checks apply. If one of them stops
+  it, Bloop says why.
+- **Its own window.** Borderless, always on top and `WS_EX_NOACTIVATE`, hidden and reused like
+  the dictation bubble, so the app in front keeps the keyboard. It is placed from the notch
+  window's real screen rect (`platform::window_origin`, then `platform::show_under`), so it
+  follows the notch's monitor and position. Its window region is a rounded rectangle
+  (`talk::rounded_outline`), because `platform::shape` takes a single polygon.
+- **Event-driven.** The cancel window and the auto-dismiss are one-shot timers tagged with a
+  generation counter, so cancelling just bumps the counter. Animation ticks run only while the
+  overlay is up, and the switch from Replying to Done is checked on those ticks.
+- **Long replies.** The bubble is a fixed size and shows the end of the reply as plain text
+  (Markdown markers dropped, anchored to the bottom). Clicking it opens the chat with the whole
+  reply, since a window that never activates can't be relied on to scroll.
+- **The toggle fetches the model.** Switching "Hey bloop" on without the Fast model now
+  downloads it and says so on the notch. Before, the only hint was on the Dictation page, so
+  switching it on from the Controls slide did nothing visible.
+- Windows only, like the listener. On Linux the overlay window is made but never placed or
+  shown.
+
+### Why it never woke, and the fix (2026-12-02)
+
+On the user's machine "Hey bloop" never heard anything, for two reasons:
+
+- **Media paused the listener.** Any media session counts, a browser tab included. Brave
+  reported Playing for a YouTube tab, so the microphone stayed closed, and nothing said so.
+  Windows' microphone history had no entry for bloop at all.
+- **Long bursts were dropped.** The listener's voice detector cut speech at 15 s, and the
+  wake thread skipped any burst over 4 s, so a request said in one breath ("Hey bloop, can
+  you explain what a monad is in simple terms?", about 7 s) was thrown away. Talk over
+  music never pauses, so it was always dropped too. The opt-in test used a 4 s detector,
+  unlike the listener, which is why it missed this.
+
+The fix:
+
+- The detector now cuts sound at `dictation::WAKE_CHUNK_SECS` (4 s).
+- `dictation::Waker` makes the per-burst decisions. It is a small state machine with the
+  transcriber passed in, so it can be tested without a model:
+  - A piece cut at full length means sound that hasn't paused. There the wake phrase may
+    appear anywhere (`wake_find`), and the request is collected over the following pieces
+    until a pause or the 8 s wait.
+  - A burst that began after a pause still has to start with the wake phrase.
+- Media no longer pauses the listener. A wake pauses the media (`MediaControl::Pause`), and
+  hiding the overlay plays it again, but only if Bloop paused it. The user asked for this.
+- Cost: while loud sound continues, one tiny-model pass runs per 4 s piece (about 0.7 s on 2
+  threads). A quiet room is unchanged.
+- The overlay lost its dark card: a round badge for Bloop and a separate speech bubble. The
+  window region is the union of the two (`platform::shape_many`, since `shape` takes a
+  single polygon).

@@ -18,7 +18,7 @@ pub fn show_fatal(message: &str) {
         .encode_utf16()
         .chain(Some(0))
         .collect();
-        let title: Vec<u16> = "bloop — startup error"
+        let title: Vec<u16> = "bloop â€” startup error"
             .encode_utf16()
             .chain(Some(0))
             .collect();
@@ -492,7 +492,7 @@ fn run(
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip("bloop · your local AI notch")
+        .with_tooltip("bloop Â· your local AI notch")
         .build()
         .map_err(|e| e.to_string())?;
     loop {
@@ -584,6 +584,62 @@ pub fn shape(window: &dyn iced::window::Window, outline: &[(f32, f32)]) {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (window, outline);
+    }
+}
+
+/// Clips the window to the union of `outlines` (logical units), like `shape` for several
+/// separate pieces (the voice overlay's badge and bubble).
+pub fn shape_many(window: &dyn iced::window::Window, outlines: &[Vec<(f32, f32)>]) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{
+                CombineRgn, CreatePolygonRgn, DeleteObject, RGN_OR, SetWindowRgn, WINDING,
+            },
+            UI::HiDpi::GetDpiForWindow,
+        };
+        let Some(hwnd) = hwnd_of(window) else {
+            return;
+        };
+        // SAFETY: hwnd is a live window of this process.
+        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        let mut region = None;
+        for outline in outlines {
+            let points: Vec<POINT> = outline
+                .iter()
+                .map(|&(x, y)| POINT {
+                    x: (x * scale).round() as i32,
+                    y: (y * scale).round() as i32,
+                })
+                .collect();
+            // SAFETY: the slice is a valid, initialized POINT array for the call's duration.
+            let piece = unsafe { CreatePolygonRgn(&points, WINDING) };
+            if piece.is_invalid() {
+                continue;
+            }
+            match region {
+                None => region = Some(piece),
+                Some(all) => {
+                    // SAFETY: both regions are ours and valid; `all` receives the union.
+                    unsafe { CombineRgn(Some(all), Some(all), Some(piece), RGN_OR) };
+                    // SAFETY: `piece` is ours and no longer needed.
+                    let _ = unsafe { DeleteObject(piece.into()) };
+                }
+            }
+        }
+        let Some(region) = region else {
+            return;
+        };
+        // SAFETY: on success the system takes ownership of the region; on failure we free it.
+        if unsafe { SetWindowRgn(hwnd, Some(region), true) } == 0 {
+            // SAFETY: the region was not adopted by the window, so it is still ours.
+            let _ = unsafe { DeleteObject(region.into()) };
+        }
+    }
+    #[cfg(not(windows))]
+    if let Some(first) = outlines.first() {
+        shape(window, first);
     }
 }
 
@@ -1571,13 +1627,13 @@ pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
 }
 
 /// What's playing in the app Windows treats as the current media session (Spotify, a browser
-/// tab, …), plus the speakers' volume.
+/// tab, â€¦), plus the speakers' volume.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct NowPlaying {
     /// Nothing when no app has a media session.
     pub track: Option<Track>,
-    /// Master volume 0.0–1.0 and mute, when there are speakers.
+    /// Master volume 0.0â€“1.0 and mute, when there are speakers.
     pub volume: Option<(f32, bool)>,
 }
 
@@ -1599,6 +1655,10 @@ pub enum MediaControl {
     /// Re-read everything (the panel opened).
     Refresh,
     TogglePlay,
+    /// "Hey bloop" pauses what's playing, and `Play` resumes that same session afterwards
+    /// (not whichever is current by then).
+    Pause,
+    Play,
     Next,
     Previous,
     SetVolume(f32),
@@ -1662,6 +1722,8 @@ fn media_loop(
     // The session whose events we hold, with its subscription tokens.
     let mut watched: Option<(Session, i64, i64)> = None;
     let mut last: Option<NowPlaying> = None;
+    // The session `MediaControl::Pause` paused, which `Play` resumes.
+    let mut paused: Option<Session> = None;
     let mut next = Some(MediaSignal::Changed);
     loop {
         let message = match next.take() {
@@ -1677,6 +1739,15 @@ fn media_loop(
                 (MediaControl::TogglePlay, Some(s)) => {
                     s.TryTogglePlayPauseAsync()?.join().map(drop)
                 }
+                (MediaControl::Pause, Some(s)) => {
+                    paused = Some(s.clone());
+                    s.TryPauseAsync()?.join().map(drop)
+                }
+                (MediaControl::Play, _) => match paused.take() {
+                    // A closed session's call fails, which is only logged.
+                    Some(s) => s.TryPlayAsync().and_then(|op| op.join()).map(drop),
+                    None => Ok(()),
+                },
                 (MediaControl::Next, Some(s)) => s.TrySkipNextAsync()?.join().map(drop),
                 (MediaControl::Previous, Some(s)) => s.TrySkipPreviousAsync()?.join().map(drop),
                 (MediaControl::SetVolume(level), _) => {
@@ -2026,7 +2097,9 @@ pub struct Listener {
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Listener {
     /// Starts listening. Errors (no microphone) are sent as `Err` and retried every 10 s.
-    pub fn start(segments: std::sync::mpsc::Sender<Result<Vec<f32>, String>>) -> Listener {
+    pub fn start(
+        segments: std::sync::mpsc::Sender<Result<bloop::dictation::Segment, String>>,
+    ) -> Listener {
         #[cfg(windows)]
         use std::sync::atomic::Ordering;
         use std::sync::{Arc, atomic::AtomicBool};
@@ -2043,10 +2116,11 @@ impl Listener {
                         std::thread::park();
                         continue;
                     }
-                    let mut vad = bloop::dictation::Vad::new(700, 15.0);
+                    let mut vad =
+                        bloop::dictation::Vad::new(700, bloop::dictation::WAKE_CHUNK_SECS);
                     let (ready_tx, _ready_rx) = std::sync::mpsc::channel();
                     let result = capture(&stop_flag, &ready_tx, &mut |samples| {
-                        for segment in vad.push(samples) {
+                        for segment in vad.push_segments(samples) {
                             if segments.send(Ok(segment)).is_err() {
                                 stop_flag.store(true, Ordering::Release);
                             }
@@ -2259,6 +2333,103 @@ pub fn hide_bubble(window: &dyn iced::window::Window) {
     let _ = window;
 }
 
+/// Where a window sits on screen: its top-left corner in physical pixels and its scale.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Origin {
+    pub x: i32,
+    pub y: i32,
+    pub scale: f32,
+}
+
+/// The on-screen origin of `window` (the notch), for placing the voice overlay under it.
+pub fn window_origin(window: &dyn iced::window::Window) -> Option<Origin> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::RECT, UI::HiDpi::GetDpiForWindow, UI::WindowsAndMessaging::GetWindowRect,
+        };
+        let hwnd = hwnd_of(window)?;
+        let mut rect = RECT::default();
+        // SAFETY: hwnd is a live window of this process; `rect` is a valid local.
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        // SAFETY: as above.
+        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        Some(Origin {
+            x: rect.left,
+            y: rect.top,
+            scale,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+/// Shows the voice overlay at `size` (logical), centred on `centre` and `top` logical units
+/// below `notch`'s origin, on top and without taking focus.
+pub fn show_under(
+    window: &dyn iced::window::Window,
+    notch: Origin,
+    centre: f32,
+    top: f32,
+    size: iced::Size,
+) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            },
+            UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos},
+        };
+        let Some(hwnd) = hwnd_of(window) else {
+            return;
+        };
+        let s = notch.scale;
+        let (w, h) = (
+            (size.width * s).round() as i32,
+            (size.height * s).round() as i32,
+        );
+        let mut x = notch.x + ((centre - size.width / 2.0) * s).round() as i32;
+        let mut y = notch.y + (top * s).round() as i32;
+        // Keep it on the notch's screen (a notch at the left or right edge would push it off).
+        let anchor = POINT {
+            x: notch.x + (centre * s).round() as i32,
+            y: notch.y,
+        };
+        // SAFETY: plain value arguments.
+        let monitor = unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a valid MONITORINFO with cbSize set.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            let work = info.rcWork;
+            x = x.clamp(work.left, (work.right - w).max(work.left));
+            y = y.clamp(work.top, (work.bottom - h).max(work.top));
+        }
+        // SAFETY: hwnd is live; NOACTIVATE keeps the foreground window where it is.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = (window, notch, centre, top, size);
+}
+
 /// The window in front, to type dictated text back into it later.
 pub fn foreground_window() -> isize {
     #[cfg(windows)]
@@ -2408,7 +2579,11 @@ mod tests {
             "{:?}",
             results.iter().find(|r| r.is_err())
         );
-        let segments: Vec<usize> = results.into_iter().flatten().map(|s| s.len()).collect();
+        let segments: Vec<usize> = results
+            .into_iter()
+            .flatten()
+            .map(|s| s.samples.len())
+            .collect();
         drop(listener);
         println!(
             "cpu {:.3}s over {:.1}s = {:.2}% of one core; segments {:?}",

@@ -1,4 +1,4 @@
-//! Real dictation check (opt-in): downloads the tiny model through bloop's verified
+﻿//! Real dictation check (opt-in): downloads the tiny model through bloop's verified
 //! downloader and transcribes a WAV file.
 //!
 //! `BLOOP_DICTATION_WAV=<16-bit PCM wav> cargo test --features dictation --test dictation -- --ignored`
@@ -120,30 +120,61 @@ async fn wake_phrase_through_vad_and_tiny_model() {
         .map(|e| e.path())
         .collect();
     files.sort();
+    // Each clip as the listener hears it: quiet, and again over music (a soft looping chord
+    // that starts 3 s before the speech and doesn't stop), through the listener's own voice
+    // detector settings and `dictation::Waker`.
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let (samples, rate, channels) = read_wav(path.to_str().unwrap());
-        // Room silence around the clip, as the microphone would hear it.
-        let mut audio = vec![0.0005f32; 16_000];
-        audio.extend(dictation::to_whisper_input(&samples, rate, channels));
-        audio.extend(vec![0.0005f32; 16_000]);
-        let mut vad = dictation::Vad::new(700, 4.0);
-        let segments = vad.push(&audio);
-        let started = std::time::Instant::now();
-        let heard: Vec<String> = segments
-            .iter()
-            .map(|s| engine.transcribe(s, "en", Some("Hey bloop."), 2).unwrap())
-            .collect();
-        let woke = heard.iter().find_map(|h| dictation::wake_match(h));
-        println!(
-            "{name}: {} segment(s) in {:?}: {heard:?} -> {woke:?}",
-            segments.len(),
-            started.elapsed()
-        );
-        assert_eq!(
-            woke.is_some(),
-            name.starts_with("pos-"),
-            "{name}: {heard:?}"
-        );
+        let speech = dictation::to_whisper_input(&samples, rate, channels);
+        for music in [false, true] {
+            let lead = if music { 3 * 16_000 } else { 16_000 };
+            let mut audio = vec![0.0f32; lead];
+            audio.extend(&speech);
+            // Music keeps playing after the speech, so the detector cuts it at the chunk length.
+            audio.extend(vec![0.0f32; if music { 6 * 16_000 } else { 16_000 }]);
+            for (i, sample) in audio.iter_mut().enumerate() {
+                let t = i as f32 / 16_000.0;
+                let bed = if music {
+                    // A beat every half second on an A-minor chord, at about a third of speech level.
+                    let beat = 0.6 + 0.4 * (-(t % 0.5) * 6.0).exp();
+                    0.02 * beat
+                        * [220.0f32, 261.6, 329.6]
+                            .iter()
+                            .map(|f| (std::f32::consts::TAU * f * t).sin())
+                            .sum::<f32>()
+                } else {
+                    0.0005
+                };
+                *sample += bed;
+            }
+            let mut vad = dictation::Vad::new(700, dictation::WAKE_CHUNK_SECS);
+            let mut waker = dictation::Waker::default();
+            let started = std::time::Instant::now();
+            let mut results = Vec::new();
+            for segment in vad.push_segments(&audio) {
+                let heard = waker
+                    .burst(&segment.samples, segment.continues, |s, prompt| {
+                        engine.transcribe(s, "en", prompt, if prompt.is_some() { 2 } else { 4 })
+                    })
+                    .unwrap();
+                results.extend(heard);
+            }
+            results.extend(waker.timeout());
+            let request = results.iter().find_map(|h| match h {
+                dictation::Heard::Request(text) => Some(text.clone()),
+                _ => None,
+            });
+            let woke = results.contains(&dictation::Heard::Woke) || request.is_some();
+            println!(
+                "{name}{}: {results:?} in {:?}",
+                if music { " (music)" } else { "" },
+                started.elapsed()
+            );
+            assert_eq!(woke, name.starts_with("pos-"), "{name}: {results:?}");
+            if name.starts_with("pos-") && !name.contains("bare") {
+                assert!(request.is_some(), "{name}: {results:?}");
+            }
+        }
     }
 }

@@ -305,6 +305,13 @@ impl Island {
                 match result {
                     Ok(()) => {
                         self.dictation.notice = "Speech model ready.".into();
+                        // Switched on from the notch: say it's listening there too (the
+                        // caller's `sync_wake` starts it).
+                        let peek = if self.config.wake_word && self.wake_model().is_some() {
+                            self.notify(Notice::Listening, "\"Hey bloop\" is listening".into())
+                        } else {
+                            Task::none()
+                        };
                         // First setup: offer sensible shortcuts if none are set.
                         if self.config.dictation_shortcut.is_empty()
                             && self.config.dictate_prompt_shortcut.is_empty()
@@ -314,10 +321,20 @@ impl Island {
                                 c.dictate_prompt_shortcut = "Ctrl+Alt+Shift+D".into();
                             });
                             self.apply_shortcuts();
-                            return save;
+                            return Task::batch([save, peek]);
+                        }
+                        return peek;
+                    }
+                    Err(error) => {
+                        self.dictation.error = error.clone();
+                        if self.config.wake_word {
+                            // Switched on from the notch: the failure shows there too.
+                            return self.notify(
+                                Notice::Error,
+                                format!("Couldn't download the speech model: {error}"),
+                            );
                         }
                     }
-                    Err(error) => self.dictation.error = error,
                 }
             }
             Action::SetModel(model) => return self.apply_live(move |c| c.dictation_model = model),
@@ -522,10 +539,11 @@ impl Island {
                     .on_toggle(|on| Message::Wake(super::wake::Action::Toggle(on))),
                 note(
                     "Say \"Hey bloop\" and then what you need: \"Hey bloop, remind me at 6 to \
-                     call Sam\" runs right away; anything else lands in the prompt for you to \
-                     send. It listens on this computer only, and Windows shows the microphone \
-                     in use while it's on. It pauses in fullscreen, while you dictate and while \
-                     music plays."
+                     call Sam\" runs right away. For anything else, Bloop shows what he heard \
+                     under the notch for a moment (with Cancel), then asks your chat's model \
+                     and says the reply in a bubble. It listens on this computer only, and Windows shows the microphone \
+                     in use while it's on. It pauses in fullscreen and while you dictate. \
+                     Waking it pauses music or videos until Bloop is done."
                         .into()
                 ),
             ]

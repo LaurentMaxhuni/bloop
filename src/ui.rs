@@ -9,6 +9,7 @@ mod media;
 mod onboarding;
 mod rich;
 mod slides;
+mod talk;
 mod wake;
 
 pub use chats::ChatAction;
@@ -154,6 +155,8 @@ pub enum Message {
     Slides(slides::Action),
     /// "Hey bloop" on or off, and what the listener heard.
     Wake(wake::Action),
+    /// Bloop's voice overlay under the notch.
+    Talk(talk::Action),
     /// Re-read the coding tools' usage files (Usage page).
     RefreshUsage,
     UsageLoaded(Box<usage::Snapshot>),
@@ -414,6 +417,8 @@ pub struct Island {
     notices: Vec<(String, live::Notice)>,
     /// "Hey bloop" listening.
     wake: wake::State,
+    /// Bloop's voice overlay (after "Hey bloop").
+    talk: talk::State,
     /// Reads the usage files; replaced in tests.
     usage_reader: fn() -> usage::Snapshot,
     /// Starts the downloaded installer; replaced in tests.
@@ -532,6 +537,7 @@ impl Island {
             notices: Vec::new(),
             slides: slides::State::default(),
             wake: wake::State::default(),
+            talk: talk::State::default(),
             usage_reader: usage::read,
             installer_launcher: platform::launch_installer,
             release_page: None,
@@ -850,7 +856,8 @@ impl Island {
             // Redraw-synced frames, only while the notch is moving.
             events.push(window::frames().map(Message::Frame));
         }
-        let live = self.live_animating();
+        // The voice overlay animates Bloop whatever the notch is doing.
+        let live = self.live_animating() || self.talk.visible();
         if live || self.needs_mascot_clock() {
             let blinking = self.blink_until.is_some_and(|until| self.now < until);
             if live || self.mood().animated() || blinking {
@@ -911,6 +918,11 @@ impl Island {
                     let panel = self.set_panel(slides::Panel::Slides);
                     return Task::batch([place, open, panel]);
                 }
+                // `BLOOP_DEBUG_TALK=listening|heard|thinking|reply|oops` shows the voice overlay.
+                #[cfg(debug_assertions)]
+                if let Ok(phase) = std::env::var("BLOOP_DEBUG_TALK") {
+                    return Task::batch([place, self.debug_talk(&phase)]);
+                }
                 return place;
             }
             Message::NotchPrepared(id) => {
@@ -928,10 +940,12 @@ impl Island {
                 if self.blink_until.is_some_and(|until| now >= until) {
                     self.blink_until = None;
                 }
+                let talk = self.talk_tick();
                 if self.reveal.is_some() {
                     self.advance_reveal();
-                    return self.scroll();
+                    return Task::batch([self.scroll(), talk]);
                 }
+                return talk;
             }
             Message::Blink(now) => {
                 self.now = now;
@@ -1078,6 +1092,9 @@ impl Island {
                     self.dictation.bubble = None;
                     self.dictation.bubble_shown = false;
                     self.dictation.bubble_ready = false;
+                    return Task::none();
+                }
+                if self.talk.closed(id) {
                     return Task::none();
                 }
                 if self.app_window == Some(id) {
@@ -1803,6 +1820,7 @@ impl Island {
                 return Task::batch([task, self.sync_wake()]);
             }
             Message::Wake(action) => return self.wake_action(action),
+            Message::Talk(action) => return self.talk_action(action),
             Message::Media(control) => return self.media_control(control),
             Message::BubbleOpened(id) => return self.bubble_opened(id),
             Message::Slides(action) => return self.slides_action(action),
@@ -2777,6 +2795,9 @@ impl Island {
         }
         if self.dictation.bubble == Some(id) {
             return self.overlay_view();
+        }
+        if self.talk.window == Some(id) {
+            return self.talk_view();
         }
         self.notch_view()
     }
@@ -5858,30 +5879,249 @@ mod tests {
         assert_ne!(app.pill_status(), "♪ Song · Band");
     }
 
+    /// The overlay's pending send, as its timer would deliver it.
+    fn send_heard(app: &mut Island) {
+        let generation = app.talk_generation();
+        let _ = app.update(Message::Talk(talk::Action::Send(generation)));
+    }
+
     #[test]
-    fn wake_requests_never_send_by_themselves() {
+    fn wake_requests_show_bloop_then_send_after_a_moment() {
         use wake::{Action, WakeEvent};
         let mut app = ready();
         let wake = |e| Message::Wake(Action::Event(e));
         let _ = app.update(wake(WakeEvent::Woke));
-        assert_eq!(app.presence.state(), State::Peek, "listening is shown");
-        // A quick command runs locally.
+        assert_eq!(app.talk.phase, talk::Phase::Listening);
+        assert!(
+            app.talk.window.is_some(),
+            "the overlay window is being made"
+        );
+        // A quick command runs locally, and Bloop says what was done.
         let _ = app.update(wake(WakeEvent::Request(
             "remind me in 5 minutes to stretch".into(),
         )));
         assert!(app.status.starts_with("Reminder set for"), "{}", app.status);
         assert!(app.request.is_none());
-        // Anything else waits in the prompt.
+        assert!(matches!(
+            &app.talk.phase,
+            talk::Phase::Said(Mood::Happy, said) if said.starts_with("Reminder set for")
+        ));
+        // Anything else is shown first, not sent yet…
         app.input = "my draft".into();
         let _ = app.update(wake(WakeEvent::Request("what's a monad".into())));
-        assert_eq!(app.input, "my draft what's a monad", "a draft is kept");
-        assert!(app.is_open());
-        assert!(
-            app.request.is_none(),
-            "a wake request is never sent without Enter"
+        assert_eq!(app.talk.phase, talk::Phase::Heard("what's a monad".into()));
+        assert!(app.request.is_none(), "not sent during the cancel window");
+        // …a stale timer does nothing…
+        let _ = app.update(Message::Talk(talk::Action::Send(0)));
+        assert!(app.request.is_none());
+        // …then it's sent, the draft stays, and the chat doesn't open.
+        send_heard(&mut app);
+        assert!(app.request.is_some());
+        assert_eq!(app.turns.last().unwrap().user, "what's a monad");
+        assert_eq!(app.input, "my draft", "a draft is kept");
+        assert!(!app.is_open());
+        assert_eq!(app.talk.phase, talk::Phase::Replying);
+        assert_eq!(
+            app.talk_mood().0,
+            Mood::Thinking,
+            "thinking until text comes"
         );
+        let id = app.request_id;
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta("A monad is".into())));
+        app.finish_reveal();
+        assert_eq!(app.talk_mood().0, Mood::Talking);
+        let _ = app.update(Message::Finished(id, Ok(())));
+        app.finish_reveal();
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.talk.phase, talk::Phase::Done);
         let _ = app.update(wake(WakeEvent::Error("No microphone found".into())));
         assert_eq!(app.wake.error, "No microphone found");
+    }
+
+    #[test]
+    fn late_events_from_a_stopped_listener_are_dropped() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        // No listener (switched off, or never started): a late request from its thread
+        // must not show the overlay or be sent.
+        let _ = app.update(Message::Wake(Action::From(
+            0,
+            WakeEvent::Request("what's a monad".into()),
+        )));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+        assert!(app.request.is_none());
+    }
+
+    #[test]
+    fn closing_bloop_while_he_listens_drops_the_request() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Woke)));
+        let _ = app.update(Message::Talk(talk::Action::Close));
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden, "not reopened");
+        let generation = app.talk_generation();
+        let _ = app.update(Message::Talk(talk::Action::Send(generation)));
+        assert!(app.request.is_none(), "never sent");
+        // The next wake works as usual.
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        assert!(matches!(app.talk.phase, talk::Phase::Heard(_)));
+    }
+
+    #[test]
+    fn fullscreen_sends_bloop_away_and_nothing_pending_is_sent() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        let generation = app.talk_generation();
+        let _ = app.present(Event::Fullscreen(true));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+        let _ = app.update(Message::Talk(talk::Action::Send(generation)));
+        assert!(app.request.is_none(), "the heard request isn't sent");
+        // Listening when fullscreen starts: the request that follows is dropped.
+        let _ = app.present(Event::Fullscreen(false));
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Woke)));
+        let _ = app.present(Event::Fullscreen(true));
+        let _ = app.update(Message::Tick(Instant::now()));
+        let _ = app.present(Event::Fullscreen(false));
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+    }
+
+    #[test]
+    fn a_heard_request_is_never_sent_to_another_chat() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        app.chat.id += 1;
+        send_heard(&mut app);
+        assert!(app.request.is_none());
+        assert!(matches!(app.talk.phase, talk::Phase::Said(Mood::Oops, _)));
+    }
+
+    #[test]
+    fn a_heard_request_can_be_cancelled() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "tell me a joke".into(),
+        ))));
+        let generation = app.talk_generation();
+        let _ = app.update(Message::Talk(talk::Action::Close));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+        let _ = app.update(Message::Talk(talk::Action::Send(generation)));
+        assert!(app.request.is_none(), "cancelled requests are never sent");
+        assert!(app.turns.is_empty());
+    }
+
+    #[test]
+    fn a_wake_request_fills_the_prompt_when_it_is_busy() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        app.editing = true;
+        app.input = "fixed".into();
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        send_heard(&mut app);
+        assert!(app.request.is_none(), "an edit in progress is never sent");
+        assert_eq!(app.input, "fixed what's a monad");
+        assert!(app.is_open());
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+    }
+
+    #[test]
+    fn a_wake_request_that_cant_be_sent_says_why() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        app.config.endpoint = "not a url".into();
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        send_heard(&mut app);
+        assert!(app.request.is_none());
+        assert!(
+            matches!(&app.talk.phase, talk::Phase::Said(Mood::Oops, why) if !why.is_empty()),
+            "{:?}",
+            app.talk.phase
+        );
+    }
+
+    #[test]
+    fn opening_the_chat_takes_over_from_the_overlay() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        send_heard(&mut app);
+        let _ = app.update(Message::Talk(talk::Action::OpenChat));
+        assert!(app.is_open());
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+        // A miss shows a short line that leaves on its own.
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Missed)));
+        assert!(matches!(app.talk.phase, talk::Phase::Said(Mood::Oops, _)));
+        let generation = app.talk_generation();
+        let _ = app.update(Message::Talk(talk::Action::Dismiss(generation)));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+        // Switching "Hey bloop" off lets go of the overlay too.
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Woke)));
+        let _ = app.update(Message::Wake(Action::Toggle(false)));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+    }
+
+    #[test]
+    fn a_wake_pauses_the_media_and_resumes_it_when_bloop_is_done() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        app.now_playing.track = Some(platform::Track {
+            title: "Song".into(),
+            playing: true,
+            ..Default::default()
+        });
+        assert!(
+            !app.wake_paused(),
+            "media playing doesn't stop the listener"
+        );
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Woke)));
+        assert!(app.talk.paused_media);
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Missed)));
+        assert!(app.talk.paused_media, "still Bloop's turn");
+        let generation = app.talk_generation();
+        let _ = app.update(Message::Talk(talk::Action::Dismiss(generation)));
+        assert!(!app.talk.paused_media, "resumed when he's done");
+        // Nothing playing: nothing to pause or resume.
+        app.now_playing.track = None;
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Woke)));
+        assert!(!app.talk.paused_media);
+    }
+
+    #[test]
+    fn the_overlay_draws_every_phase() {
+        let mut app = ready();
+        let id = window::Id::unique();
+        app.talk.window = Some(id);
+        for phase in [
+            talk::Phase::Listening,
+            talk::Phase::Heard("what's a monad".into()),
+            talk::Phase::Replying,
+            talk::Phase::Done,
+            talk::Phase::Said(Mood::Oops, "Sorry".into()),
+        ] {
+            app.talk.phase = phase;
+            assert_eq!(app.view(id).as_widget().size().width, Length::Fill);
+        }
     }
 
     #[test]
@@ -5898,6 +6138,11 @@ mod tests {
             app.dictation.notice.contains("Fast model"),
             "{}",
             app.dictation.notice
+        );
+        // With dictation built in, switching it on fetches the Fast model it needs.
+        assert_eq!(
+            app.dictation.download.is_some(),
+            bloop::dictation::AVAILABLE
         );
         let _ = app.update(Message::ShowPage(AppPage::Dictation));
         let _ = app.dashboard_view();

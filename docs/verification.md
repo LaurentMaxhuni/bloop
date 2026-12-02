@@ -1214,3 +1214,57 @@ Not checked:
 - The weather on screen in the app; the Now slide was captured with weather off.
 - Switching between slides and chat on screen, the light theme, and the Linux build. CI checks
   Linux.
+
+## Bloop's voice overlay (2026-12-02)
+
+- UI state tests (`ui::tests`):
+  - A wake shows the overlay listening.
+  - A quick command runs locally and Bloop says the result.
+  - Any other request is held for the cancel window, and a stale timer doesn't send it. Once
+    the window ends it is sent: the draft is kept and the chat stays closed. Bloop thinks,
+    then talks, then the overlay moves to Done.
+  - Cancel drops the request.
+  - With an edit in progress, the request goes into the prompt instead.
+  - A request that can't be sent (bad endpoint) shows the reason.
+  - Opening the chat, a dismissal, or switching the feature off hides the overlay.
+  - Every phase renders.
+- In dictation builds, switching "Hey bloop" on without the Fast model starts the download
+  (`wake_toggle_without_a_model_explains_and_does_not_listen`).
+- Unit tests: `talk::plain` and `talk::rounded_outline`.
+- On screen (Windows 11, 1920×1080 at 100 %, debug build, `BLOOP_DEBUG_TALK`): the listening,
+  heard (with Cancel), thinking and finished-reply phases each showed as a dark card centred
+  under the notch, with Bloop and the speech bubble, over a maximized browser that kept focus.
+  The "Didn't catch that" line had already gone when its screenshot was taken, 5 s in, which
+  matches its 2.6 s timeout.
+- Not verified:
+  - the real spoken wake → send path (needs the microphone and a dictation build);
+  - `--features dictation` builds and tests (no libclang on this machine; CI runs them);
+  - clicking Cancel, × and the bubble on the no-activate window;
+  - the move to Done and the auto-dismiss on screen;
+  - high DPI, a notch at the left or right edge (the clamp is untested), several monitors;
+  - Linux (no listener there, so no overlay).
+
+### Why it never woke, and the fix (2026-12-02)
+
+- Diagnosis on the user's machine:
+  - Settings had `wake_word` on, and the tiny model was installed.
+  - Windows' microphone history (CapabilityAccessManager) had no entry for bloop.
+  - The media session manager reported Brave as Playing, and the old listener paused for any
+    playing session.
+- `dictation::wake_tests::the_waker_hears_short_long_and_split_requests` covers short, bare,
+  long (split across pieces), over-music (mid-piece) and paused-mid-request cases, plus a
+  burst that doesn't start with the phrase.
+- `wake_phrase_through_vad_and_tiny_model` now uses the listener's own detector settings and
+  `Waker`. Release build, `--features dictation`, with the real tiny model, on Windows TTS
+  clips. Each clip ran in quiet and over a synthetic music bed (a pulsing chord at about a
+  third of speech level, starting 3 s before the speech and continuing 6 s after):
+  - In quiet and over music, each positive clip woke and the negative clip didn't (10/10 runs).
+  - The 7 s one-breath request came through whole. It had been skipped before.
+  - The short request and the reminder came through over music.
+- `a_wake_pauses_the_media_and_resumes_it_when_bloop_is_done` (UI state).
+- `cargo clippy --all-targets -D warnings` and `cargo test` pass with and without
+  `--features dictation`. libclang and CMake came from the pip wheels, with
+  `CMAKE_GENERATOR="Visual Studio 16 2019"`.
+- Not verified: a human voice on a real microphone, real music through speakers, Brave
+  actually pausing and resuming on `TryPauseAsync` and `TryPlayAsync`, and the new badge and
+  bubble look on screen.
