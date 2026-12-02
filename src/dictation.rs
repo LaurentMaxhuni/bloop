@@ -462,6 +462,9 @@ pub struct Waker {
     awaiting: bool,
     /// The request so far, while it is still being spoken (pieces cut at the chunk length).
     collecting: Option<String>,
+    /// The last words of a piece cut mid-sound, so a wake phrase split across two pieces
+    /// ("… hey" | "bloop, …") is still found.
+    carry: String,
 }
 
 /// A request this long is enough; past it, collecting stops.
@@ -480,6 +483,7 @@ impl Waker {
     ) -> Result<Option<Heard>, String> {
         // A full-length piece was cut from sound that hadn't paused: more is coming.
         let cut = burst.len() >= (WAKE_CHUNK_SECS * SAMPLE_RATE as f32) as usize;
+        let carry = std::mem::take(&mut self.carry);
         if self.waiting() {
             let mut request = self.collecting.take().unwrap_or_default();
             self.awaiting = false;
@@ -488,14 +492,32 @@ impl Waker {
                 request.push(' ');
             }
             request.push_str(more.trim());
-            if cut && request.len() < LONGEST_REQUEST {
+            // A piece with no words (sound Bloop can't pause) ends the request.
+            if cut && enough(&more) && request.len() < LONGEST_REQUEST {
                 self.collecting = Some(request);
                 return Ok(None);
             }
             return Ok(Some(finish(request)));
         }
         let heard = transcribe(burst, Some("Hey bloop."))?;
-        let Some(rest) = wake_find(&heard, if cut { usize::MAX } else { 2 }) else {
+        // Joined to the previous piece's last words when the sound never paused.
+        let joined = if carry.is_empty() {
+            heard
+        } else {
+            format!("{carry} {heard}")
+        };
+        let Some(rest) = wake_find(
+            &joined,
+            if cut || !carry.is_empty() {
+                usize::MAX
+            } else {
+                2
+            },
+        ) else {
+            if cut {
+                let words: Vec<&str> = joined.split_whitespace().collect();
+                self.carry = words[words.len().saturating_sub(2)..].join(" ");
+            }
             return Ok(None);
         };
         if cut {
@@ -514,6 +536,7 @@ impl Waker {
     pub fn timeout(&mut self) -> Option<Heard> {
         let was_waiting = self.waiting();
         self.awaiting = false;
+        self.carry.clear();
         let request = self.collecting.take().unwrap_or_default();
         was_waiting.then(|| finish(request))
     }
@@ -631,6 +654,19 @@ mod wake_tests {
         assert_eq!(w.timeout(), Some(Heard::Request("what time".into())));
         // Not at the start of a burst that began after a pause: no wake.
         assert_eq!(hear(&mut w, "I said hey bloop yesterday", false), None);
+        // A wake phrase split across two pieces of unbroken sound.
+        assert_eq!(hear(&mut w, "music music hey", true), None);
+        assert_eq!(
+            hear(&mut w, "bloop tell me a joke", false),
+            Some(Heard::Request("tell me a joke".into()))
+        );
+        // Only right after a cut: a pause in between drops the carried words.
+        assert_eq!(hear(&mut w, "la la hey", true), None);
+        assert_eq!(hear(&mut w, "the blue jacket", false), None);
+        assert_eq!(hear(&mut w, "bloop is a name", false), None);
+        // A wordless piece (music Bloop couldn't pause) ends the request.
+        assert_eq!(hear(&mut w, "Hey bloop, play", true), Some(Heard::Woke));
+        assert_eq!(hear(&mut w, "", true), Some(Heard::Request("play".into())));
     }
 
     #[test]

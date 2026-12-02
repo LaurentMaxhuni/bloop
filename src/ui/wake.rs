@@ -14,6 +14,9 @@ use crate::{platform, presence::Event, presence::State as Presence};
 use bloop::dictation;
 use iced::Task;
 
+/// The longest Bloop listens for one request after "Hey bloop", however the sound goes.
+#[cfg(feature = "dictation")]
+const LONGEST_LISTEN: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long to wait for (more of) the request after "Hey bloop".
 #[cfg(feature = "dictation")]
 const AWAIT_REQUEST: std::time::Duration = std::time::Duration::from_secs(8);
@@ -34,11 +37,16 @@ pub enum WakeEvent {
 pub enum Action {
     Toggle(bool),
     Event(WakeEvent),
+    /// An event from the listener session with this number; dropped unless that session is
+    /// still the one listening (a late reply from a stopped one must never send anything).
+    From(u64, WakeEvent),
 }
 
 #[derive(Debug, Default)]
 pub struct State {
     listener: Option<platform::Listener>,
+    /// Numbers listener sessions; bumped whenever one starts or stops.
+    session: u64,
     pub error: String,
 }
 
@@ -74,6 +82,7 @@ impl Island {
             (Some(_), None) => {
                 // Dropping the listener closes the microphone; the wake thread then ends.
                 self.wake.listener = None;
+                self.wake.session += 1;
                 Task::none()
             }
             _ => Task::none(),
@@ -85,6 +94,8 @@ impl Island {
     fn start_wake(&mut self, model: std::path::PathBuf) -> Task<Message> {
         let (segments_tx, segments_rx) = std::sync::mpsc::channel();
         self.wake.listener = Some(platform::Listener::start(segments_tx));
+        self.wake.session += 1;
+        let session = self.wake.session;
         self.wake.error.clear();
         let language = match self.config.dictation_language.as_str() {
             "auto" => "en".to_owned(),
@@ -100,12 +111,12 @@ impl Island {
                     .spawn(move || wake_loop(&model, &language, &segments_rx, &tx));
                 if let Err(error) = spawned {
                     let _ = out
-                        .send(Action::Event(WakeEvent::Error(error.to_string())))
+                        .send(Action::From(session, WakeEvent::Error(error.to_string())))
                         .await;
                     return;
                 }
                 while let Some(event) = rx.recv().await {
-                    if out.send(Action::Event(event)).await.is_err() {
+                    if out.send(Action::From(session, event)).await.is_err() {
                         return;
                     }
                 }
@@ -116,6 +127,13 @@ impl Island {
 
     pub(super) fn wake_action(&mut self, action: Action) -> Task<Message> {
         match action {
+            Action::From(session, event) => {
+                let current = self.wake.listener.is_some() && session == self.wake.session;
+                if current && self.config.wake_word {
+                    return self.wake_action(Action::Event(event));
+                }
+                Task::none()
+            }
             Action::Toggle(on) => {
                 let save = self.apply_live(move |c| c.wake_word = on);
                 let mut fetch = Task::none();
@@ -213,10 +231,16 @@ fn wake_loop(
         }
     };
     let mut waker = dictation::Waker::default();
+    // When the current request has to be finished by.
+    let mut until: Option<std::time::Instant> = None;
     loop {
         let next = if waker.waiting() {
-            segments.recv_timeout(AWAIT_REQUEST)
+            let now = std::time::Instant::now();
+            let end = *until.get_or_insert(now + LONGEST_LISTEN);
+            let wait = AWAIT_REQUEST.min(end.saturating_duration_since(now));
+            segments.recv_timeout(wait)
         } else {
+            until = None;
             segments.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         let heard = match next {

@@ -5939,6 +5939,20 @@ mod tests {
     }
 
     #[test]
+    fn late_events_from_a_stopped_listener_are_dropped() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        // No listener (switched off, or never started): a late request from its thread
+        // must not show the overlay or be sent.
+        let _ = app.update(Message::Wake(Action::From(
+            0,
+            WakeEvent::Request("what's a monad".into()),
+        )));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+        assert!(app.request.is_none());
+    }
+
+    #[test]
     fn a_heard_request_can_be_cancelled() {
         use wake::{Action, WakeEvent};
         let mut app = ready();
