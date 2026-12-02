@@ -542,8 +542,8 @@ impl Island {
                      call Sam\" runs right away. For anything else, Bloop shows what he heard \
                      under the notch for a moment (with Cancel), then asks your chat's model \
                      and says the reply in a bubble. It listens on this computer only, and Windows shows the microphone \
-                     in use while it's on. It pauses in fullscreen, while you dictate and while \
-                     music plays."
+                     in use while it's on. It pauses in fullscreen and while you dictate. \
+                     Waking it pauses music or videos until Bloop is done."
                         .into()
                 ),
             ]

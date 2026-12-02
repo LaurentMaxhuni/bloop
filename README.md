@@ -150,7 +150,9 @@ Desktop notes:
   reply in the bubble. Click the bubble to open the whole chat. Switching it on downloads the
   Fast model if it isn't there yet.
   It listens on this computer only. Windows shows the microphone in use while it's on, and it
-  pauses in fullscreen, while you dictate and while music plays. Costs: about 0.1 % of one core
+  pauses in fullscreen and while you dictate. It keeps listening while music or a video plays,
+  and when you wake it, Bloop pauses what's playing and resumes it when he's done. Costs: about
+  0.1 % of one core
   in a quiet room, about 87 MB of memory for the tiny model, and roughly 0.7 s of two cores for
   each burst of speech it checks. Windows only.
 - **Usage.** The **Usage** page in the app window shows your coding tools' limits without

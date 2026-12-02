@@ -1243,3 +1243,28 @@ Not checked:
   - the move to Done and the auto-dismiss on screen;
   - high DPI, a notch at the left or right edge (the clamp is untested), several monitors;
   - Linux (no listener there, so no overlay).
+
+### Why it never woke, and the fix (2026-12-02)
+
+- Diagnosis on the user's machine:
+  - Settings had `wake_word` on, and the tiny model was installed.
+  - Windows' microphone history (CapabilityAccessManager) had no entry for bloop.
+  - The media session manager reported Brave as Playing, and the old listener paused for any
+    playing session.
+- `dictation::wake_tests::the_waker_hears_short_long_and_split_requests` covers short, bare,
+  long (split across pieces), over-music (mid-piece) and paused-mid-request cases, plus a
+  burst that doesn't start with the phrase.
+- `wake_phrase_through_vad_and_tiny_model` now uses the listener's own detector settings and
+  `Waker`. Release build, `--features dictation`, with the real tiny model, on Windows TTS
+  clips. Each clip ran in quiet and over a synthetic music bed (a pulsing chord at about a
+  third of speech level, starting 3 s before the speech and continuing 6 s after):
+  - In quiet and over music, each positive clip woke and the negative clip didn't (10/10 runs).
+  - The 7 s one-breath request came through whole. It had been skipped before.
+  - The short request and the reminder came through over music.
+- `a_wake_pauses_the_media_and_resumes_it_when_bloop_is_done` (UI state).
+- `cargo clippy --all-targets -D warnings` and `cargo test` pass with and without
+  `--features dictation`. libclang and CMake came from the pip wheels, with
+  `CMAKE_GENERATOR="Visual Studio 16 2019"`.
+- Not verified: a human voice on a real microphone, real music through speakers, Brave
+  actually pausing and resuming on `TryPauseAsync` and `TryPlayAsync`, and the new badge and
+  bubble look on screen.
