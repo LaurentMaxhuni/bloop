@@ -144,8 +144,11 @@ Desktop notes:
   to the clipboard instead of being typed. Windows only for now; recordings stop at 2 minutes.
 - **"Hey bloop".** Off by default; switch it on at **Dictation → Hey bloop** (it uses the
   Fast model, a one-time 75 MB download offered right there). Then say "Hey bloop, remind me at 6 to call Sam" or "Hey bloop", pause, and
-  your request. Reminders, to-dos, notes and focus run right away; anything else lands in the
-  prompt and waits for you to press Enter, so a misheard wake never sends room talk to a model.
+  your request. Reminders, to-dos, notes and focus run right away. For anything else a bigger
+  Bloop drops out of the notch with a speech bubble. He shows what he heard for about a second
+  and a half (press **Cancel** if he misheard), then asks the chat's model, thinks, and says the
+  reply in the bubble. Click the bubble to open the whole chat. Switching it on downloads the
+  Fast model if it isn't there yet.
   It listens on this computer only. Windows shows the microphone in use while it's on, and it
   pauses in fullscreen, while you dictate and while music plays. Costs: about 0.1 % of one core
   in a quiet room, about 87 MB of memory for the tiny model, and roughly 0.7 s of two cores for

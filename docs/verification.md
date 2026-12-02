@@ -1214,3 +1214,20 @@ Not checked:
 - The weather on screen in the app; the Now slide was captured with weather off.
 - Switching between slides and chat on screen, the light theme, and the Linux build. CI checks
   Linux.
+
+## Bloop's voice overlay (2026-12-02)
+
+- UI state tests (`ui::tests`):
+  - A wake shows the overlay listening.
+  - A quick command runs locally and Bloop says the result.
+  - Any other request is held for the cancel window, and a stale timer doesn't send it. Once
+    the window ends it is sent: the draft is kept and the chat stays closed. Bloop thinks,
+    then talks, then the overlay moves to Done.
+  - Cancel drops the request.
+  - With an edit in progress, the request goes into the prompt instead.
+  - A request that can't be sent (bad endpoint) shows the reason.
+  - Opening the chat, a dismissal, or switching the feature off hides the overlay.
+  - Every phase renders.
+- In dictation builds, switching "Hey bloop" on without the Fast model starts the download
+  (`wake_toggle_without_a_model_explains_and_does_not_listen`).
+- Unit tests: `talk::plain` and `talk::rounded_outline`.
