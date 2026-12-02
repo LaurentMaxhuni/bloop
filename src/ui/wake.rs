@@ -48,6 +48,8 @@ pub struct State {
     /// Numbers listener sessions; bumped whenever one starts or stops.
     session: u64,
     pub error: String,
+    /// The user closed the overlay while Bloop was listening: drop this wake's outcome.
+    pub(super) cancelled: bool,
 }
 
 impl Island {
@@ -165,7 +167,12 @@ impl Island {
                 let sync = self.sync_wake();
                 Task::batch([save, fetch, hide, sync])
             }
+            Action::Event(WakeEvent::Request(_) | WakeEvent::Missed) if self.wake.cancelled => {
+                self.wake.cancelled = false;
+                Task::none()
+            }
             Action::Event(WakeEvent::Woke) => {
+                self.wake.cancelled = false;
                 let hush = self.pause_media_for_talk();
                 Task::batch([hush, self.talk(talk::Phase::Listening)])
             }

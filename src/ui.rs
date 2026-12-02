@@ -5953,6 +5953,26 @@ mod tests {
     }
 
     #[test]
+    fn closing_bloop_while_he_listens_drops_the_request() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Woke)));
+        let _ = app.update(Message::Talk(talk::Action::Close));
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden, "not reopened");
+        let generation = app.talk_generation();
+        let _ = app.update(Message::Talk(talk::Action::Send(generation)));
+        assert!(app.request.is_none(), "never sent");
+        // The next wake works as usual.
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        assert!(matches!(app.talk.phase, talk::Phase::Heard(_)));
+    }
+
+    #[test]
     fn a_heard_request_can_be_cancelled() {
         use wake::{Action, WakeEvent};
         let mut app = ready();

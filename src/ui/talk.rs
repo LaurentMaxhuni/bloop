@@ -216,7 +216,14 @@ impl Island {
                 return self.talk(Phase::Hidden);
             }
             Action::Send(_) | Action::Dismiss(_) => {}
-            Action::Close => return self.talk(Phase::Hidden),
+            Action::Close => {
+                if self.talk.phase == Phase::Listening {
+                    // Closed while listening: whatever the listener hears next for this
+                    // wake (the request, or a miss) is dropped, never run or sent.
+                    self.wake.cancelled = true;
+                }
+                return self.talk(Phase::Hidden);
+            }
             Action::OpenChat => {
                 let hide = self.talk(Phase::Hidden);
                 let open = if self.is_open() {
