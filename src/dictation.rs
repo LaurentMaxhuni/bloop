@@ -310,6 +310,19 @@ pub struct Vad {
     hangover: u32,
     /// Longest segment kept, in samples (longer speech is cut and emitted).
     max_len: usize,
+    /// The last segment was cut at `max_len` and no quiet frame has come since.
+    after_cut: bool,
+    /// The segment being gathered started straight after a cut one.
+    continues: bool,
+}
+
+/// A piece of speech from `Vad::push_segments`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    pub samples: Vec<f32>,
+    /// It follows a piece cut at the length limit with no quiet frame in between: the same
+    /// unbroken sound, so words may run across the cut.
+    pub continues: bool,
 }
 
 /// Frames of speech needed to start a segment (90 ms).
@@ -332,11 +345,21 @@ impl Vad {
             in_speech: false,
             hangover: (hangover_ms / 30).max(1),
             max_len: (max_secs * SAMPLE_RATE as f32) as usize,
+            after_cut: false,
+            continues: false,
         }
     }
 
     /// Feeds samples; returns any segments that finished.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+        self.push_segments(samples)
+            .into_iter()
+            .map(|segment| segment.samples)
+            .collect()
+    }
+
+    /// Like `push`, with each segment marked when it continues a cut one.
+    pub fn push_segments(&mut self, samples: &[f32]) -> Vec<Segment> {
         let mut done = Vec::new();
         for &s in samples {
             self.pending.push(s);
@@ -350,7 +373,7 @@ impl Vad {
         done
     }
 
-    fn frame(&mut self, frame: &[f32]) -> Option<Vec<f32>> {
+    fn frame(&mut self, frame: &[f32]) -> Option<Segment> {
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
         let loud = rms > (self.floor * 3.0).max(MIN_RMS);
         if !self.in_speech {
@@ -362,8 +385,13 @@ impl Vad {
                 self.preroll.pop_front();
             }
             self.speech_frames = if loud { self.speech_frames + 1 } else { 0 };
+            if !loud {
+                // Any quiet frame breaks the run from a cut piece.
+                self.after_cut = false;
+            }
             if self.speech_frames >= START_FRAMES {
                 self.in_speech = true;
+                self.continues = std::mem::take(&mut self.after_cut);
                 self.silent_frames = 0;
                 self.segment = self.preroll.drain(..).collect();
             }
@@ -374,7 +402,11 @@ impl Vad {
         if self.silent_frames >= self.hangover || self.segment.len() >= self.max_len {
             self.in_speech = false;
             self.speech_frames = 0;
-            return Some(std::mem::take(&mut self.segment));
+            self.after_cut = self.silent_frames == 0;
+            return Some(Segment {
+                samples: std::mem::take(&mut self.segment),
+                continues: self.continues,
+            });
         }
         None
     }
@@ -465,6 +497,9 @@ pub struct Waker {
     /// The last words of a piece cut mid-sound, so a wake phrase split across two pieces
     /// ("… hey" | "bloop, …") is still found.
     carry: String,
+    /// Tests: whether the last burst was cut (so the next one continues it).
+    #[cfg(test)]
+    test_after_cut: bool,
 }
 
 /// A request this long is enough; past it, collecting stops.
@@ -476,14 +511,18 @@ impl Waker {
         self.awaiting || self.collecting.is_some()
     }
 
+    /// `continues`: the burst follows the last one with no pause (`Segment::continues`).
     pub fn burst(
         &mut self,
         burst: &[f32],
+        continues: bool,
         mut transcribe: impl FnMut(&[f32], Option<&str>) -> Result<String, String>,
     ) -> Result<Option<Heard>, String> {
         // A full-length piece was cut from sound that hadn't paused: more is coming.
         let cut = burst.len() >= (WAKE_CHUNK_SECS * SAMPLE_RATE as f32) as usize;
+        // Words carried from the last piece only join one that runs straight on from it.
         let carry = std::mem::take(&mut self.carry);
+        let carry = if continues { carry } else { String::new() };
         if self.waiting() {
             let mut request = self.collecting.take().unwrap_or_default();
             self.awaiting = false;
@@ -597,13 +636,20 @@ mod wake_tests {
         text.chars().map(|c| c as u32 as f32).collect()
     }
 
+    /// One burst; a burst right after a cut one continues it (no pause in between).
     fn hear(waker: &mut Waker, text: &str, cut: bool) -> Option<Heard> {
+        let continues = waker.test_after_cut;
+        hear_after(waker, text, cut, continues)
+    }
+
+    fn hear_after(waker: &mut Waker, text: &str, cut: bool, continues: bool) -> Option<Heard> {
         let mut samples = said(text);
         if cut {
             samples.resize((WAKE_CHUNK_SECS * SAMPLE_RATE as f32) as usize, 0.0);
         }
+        waker.test_after_cut = cut;
         waker
-            .burst(&samples, |s, _| {
+            .burst(&samples, continues, |s, _| {
                 Ok(s.iter()
                     .take_while(|&&x| x != 0.0)
                     .map(|&x| char::from_u32(x as u32).unwrap())
@@ -660,13 +706,38 @@ mod wake_tests {
             hear(&mut w, "bloop tell me a joke", false),
             Some(Heard::Request("tell me a joke".into()))
         );
-        // Only right after a cut: a pause in between drops the carried words.
+        // Only straight after a cut: a pause in between drops the carried words, however
+        // long the next utterance waits.
         assert_eq!(hear(&mut w, "la la hey", true), None);
-        assert_eq!(hear(&mut w, "the blue jacket", false), None);
+        assert_eq!(hear_after(&mut w, "bloop is a name", false, false), None);
+        assert_eq!(hear(&mut w, "la la hey", true), None);
+        assert_eq!(hear_after(&mut w, "the blue jacket", false, false), None);
         assert_eq!(hear(&mut w, "bloop is a name", false), None);
         // A wordless piece (music Bloop couldn't pause) ends the request.
         assert_eq!(hear(&mut w, "Hey bloop, play", true), Some(Heard::Woke));
         assert_eq!(hear(&mut w, "", true), Some(Heard::Request("play".into())));
+    }
+
+    #[test]
+    fn vad_marks_pieces_that_run_straight_on_from_a_cut() {
+        let tone = |secs: f32, level: f32| -> Vec<f32> {
+            (0..(secs * SAMPLE_RATE as f32) as usize)
+                .map(|i| level * (i as f32 * 0.3).sin())
+                .collect()
+        };
+        let mut vad = Vad::new(600, 2.0);
+        let mut audio = tone(1.0, 0.0001);
+        audio.extend(tone(5.0, 0.3));
+        audio.extend(tone(1.0, 0.0001));
+        audio.extend(tone(1.0, 0.3));
+        audio.extend(tone(1.0, 0.0001));
+        let marks: Vec<bool> = vad
+            .push_segments(&audio)
+            .iter()
+            .map(|s| s.continues)
+            .collect();
+        // Two cut pieces and the rest of the unbroken tone, then a new burst after a pause.
+        assert_eq!(marks, [false, true, true, false]);
     }
 
     #[test]

@@ -152,9 +152,9 @@ async fn wake_phrase_through_vad_and_tiny_model() {
             let mut waker = dictation::Waker::default();
             let started = std::time::Instant::now();
             let mut results = Vec::new();
-            for segment in vad.push(&audio) {
+            for segment in vad.push_segments(&audio) {
                 let heard = waker
-                    .burst(&segment, |s, prompt| {
+                    .burst(&segment.samples, segment.continues, |s, prompt| {
                         engine.transcribe(s, "en", prompt, if prompt.is_some() { 2 } else { 4 })
                     })
                     .unwrap();

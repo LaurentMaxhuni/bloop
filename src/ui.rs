@@ -5998,6 +5998,19 @@ mod tests {
     }
 
     #[test]
+    fn a_heard_request_is_never_sent_to_another_chat() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        app.chat.id += 1;
+        send_heard(&mut app);
+        assert!(app.request.is_none());
+        assert!(matches!(app.talk.phase, talk::Phase::Said(Mood::Oops, _)));
+    }
+
+    #[test]
     fn a_heard_request_can_be_cancelled() {
         use wake::{Action, WakeEvent};
         let mut app = ready();

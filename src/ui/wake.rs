@@ -226,7 +226,7 @@ impl Island {
 fn wake_loop(
     model: &std::path::Path,
     language: &str,
-    segments: &std::sync::mpsc::Receiver<Result<Vec<f32>, String>>,
+    segments: &std::sync::mpsc::Receiver<Result<dictation::Segment, String>>,
     events: &tokio::sync::mpsc::UnboundedSender<WakeEvent>,
 ) {
     use dictation::Heard;
@@ -256,7 +256,7 @@ fn wake_loop(
             Err(RecvTimeoutError::Timeout) => Ok(waker.timeout()),
             Err(RecvTimeoutError::Disconnected) => return,
             Ok(Err(error)) => Err(error),
-            Ok(Ok(burst)) => waker.burst(&burst, |samples, prompt| {
+            Ok(Ok(burst)) => waker.burst(&burst.samples, burst.continues, |samples, prompt| {
                 // The wake check runs on every burst, so it uses fewer threads.
                 let threads = if prompt.is_some() { 2 } else { 4 };
                 engine.transcribe(samples, language, prompt, threads)
@@ -279,7 +279,7 @@ fn wake_loop(
 fn wake_loop(
     _model: &std::path::Path,
     _language: &str,
-    _segments: &std::sync::mpsc::Receiver<Result<Vec<f32>, String>>,
+    _segments: &std::sync::mpsc::Receiver<Result<dictation::Segment, String>>,
     events: &tokio::sync::mpsc::UnboundedSender<WakeEvent>,
 ) {
     let _ = events.send(WakeEvent::Error(

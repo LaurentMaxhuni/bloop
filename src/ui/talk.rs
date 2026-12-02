@@ -90,6 +90,8 @@ pub struct State {
     generation: u64,
     /// The request whose reply is on show.
     request: u64,
+    /// The chat and profile a heard request belongs to; it is never sent elsewhere.
+    heard_for: (i64, u32),
     /// When the current phase began, for the mascot's one-shot motions.
     since: Instant,
     /// Bloop paused the media when woken; it plays again when he's done.
@@ -105,6 +107,7 @@ impl Default for State {
             shown: None,
             generation: 0,
             request: 0,
+            heard_for: (0, 0),
             since: Instant::now(),
             paused_media: false,
         }
@@ -174,6 +177,10 @@ impl Island {
         talk.since = Instant::now();
         talk.phase = phase;
         let generation = talk.generation;
+        if matches!(talk.phase, Phase::Heard(_)) {
+            talk.heard_for = (self.chat.id, self.chat.profile);
+        }
+        let talk = &mut self.talk;
         let resume = if talk.phase == Phase::Hidden && std::mem::take(&mut talk.paused_media) {
             self.media_control(platform::MediaControl::Play)
         } else {
@@ -241,6 +248,13 @@ impl Island {
     /// attachment or an edit in progress the prompt is busy, so the request goes into it for
     /// the user to send, as before.
     fn send_heard(&mut self, request: String) -> Task<Message> {
+        if (self.chat.id, self.chat.profile) != self.talk.heard_for {
+            // Another chat or profile was picked during the cancel window.
+            return self.talk(Phase::Said(
+                Mood::Oops,
+                "You switched chats, so I didn't send that.".into(),
+            ));
+        }
         if self.request.is_some() {
             return self.talk(Phase::Said(
                 Mood::Oops,

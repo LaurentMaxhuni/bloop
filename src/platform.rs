@@ -18,7 +18,7 @@ pub fn show_fatal(message: &str) {
         .encode_utf16()
         .chain(Some(0))
         .collect();
-        let title: Vec<u16> = "bloop — startup error"
+        let title: Vec<u16> = "bloop â€” startup error"
             .encode_utf16()
             .chain(Some(0))
             .collect();
@@ -492,7 +492,7 @@ fn run(
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip("bloop · your local AI notch")
+        .with_tooltip("bloop Â· your local AI notch")
         .build()
         .map_err(|e| e.to_string())?;
     loop {
@@ -1627,13 +1627,13 @@ pub fn launch_installer(path: &std::path::Path) -> Result<(), String> {
 }
 
 /// What's playing in the app Windows treats as the current media session (Spotify, a browser
-/// tab, …), plus the speakers' volume.
+/// tab, â€¦), plus the speakers' volume.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct NowPlaying {
     /// Nothing when no app has a media session.
     pub track: Option<Track>,
-    /// Master volume 0.0–1.0 and mute, when there are speakers.
+    /// Master volume 0.0â€“1.0 and mute, when there are speakers.
     pub volume: Option<(f32, bool)>,
 }
 
@@ -2097,7 +2097,9 @@ pub struct Listener {
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Listener {
     /// Starts listening. Errors (no microphone) are sent as `Err` and retried every 10 s.
-    pub fn start(segments: std::sync::mpsc::Sender<Result<Vec<f32>, String>>) -> Listener {
+    pub fn start(
+        segments: std::sync::mpsc::Sender<Result<bloop::dictation::Segment, String>>,
+    ) -> Listener {
         #[cfg(windows)]
         use std::sync::atomic::Ordering;
         use std::sync::{Arc, atomic::AtomicBool};
@@ -2118,7 +2120,7 @@ impl Listener {
                         bloop::dictation::Vad::new(700, bloop::dictation::WAKE_CHUNK_SECS);
                     let (ready_tx, _ready_rx) = std::sync::mpsc::channel();
                     let result = capture(&stop_flag, &ready_tx, &mut |samples| {
-                        for segment in vad.push(samples) {
+                        for segment in vad.push_segments(samples) {
                             if segments.send(Ok(segment)).is_err() {
                                 stop_flag.store(true, Ordering::Release);
                             }
@@ -2577,7 +2579,11 @@ mod tests {
             "{:?}",
             results.iter().find(|r| r.is_err())
         );
-        let segments: Vec<usize> = results.into_iter().flatten().map(|s| s.len()).collect();
+        let segments: Vec<usize> = results
+            .into_iter()
+            .flatten()
+            .map(|s| s.samples.len())
+            .collect();
         drop(listener);
         println!(
             "cpu {:.3}s over {:.1}s = {:.2}% of one core; segments {:?}",
