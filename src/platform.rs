@@ -1655,7 +1655,8 @@ pub enum MediaControl {
     /// Re-read everything (the panel opened).
     Refresh,
     TogglePlay,
-    /// Pause and play (not toggle): "Hey bloop" pauses what's playing and resumes it after.
+    /// "Hey bloop" pauses what's playing, and `Play` resumes that same session afterwards
+    /// (not whichever is current by then).
     Pause,
     Play,
     Next,
@@ -1721,6 +1722,8 @@ fn media_loop(
     // The session whose events we hold, with its subscription tokens.
     let mut watched: Option<(Session, i64, i64)> = None;
     let mut last: Option<NowPlaying> = None;
+    // The session `MediaControl::Pause` paused, which `Play` resumes.
+    let mut paused: Option<Session> = None;
     let mut next = Some(MediaSignal::Changed);
     loop {
         let message = match next.take() {
@@ -1736,8 +1739,15 @@ fn media_loop(
                 (MediaControl::TogglePlay, Some(s)) => {
                     s.TryTogglePlayPauseAsync()?.join().map(drop)
                 }
-                (MediaControl::Pause, Some(s)) => s.TryPauseAsync()?.join().map(drop),
-                (MediaControl::Play, Some(s)) => s.TryPlayAsync()?.join().map(drop),
+                (MediaControl::Pause, Some(s)) => {
+                    paused = Some(s.clone());
+                    s.TryPauseAsync()?.join().map(drop)
+                }
+                (MediaControl::Play, _) => match paused.take() {
+                    // A closed session's call fails, which is only logged.
+                    Some(s) => s.TryPlayAsync().and_then(|op| op.join()).map(drop),
+                    None => Ok(()),
+                },
                 (MediaControl::Next, Some(s)) => s.TrySkipNextAsync()?.join().map(drop),
                 (MediaControl::Previous, Some(s)) => s.TrySkipPreviousAsync()?.join().map(drop),
                 (MediaControl::SetVolume(level), _) => {

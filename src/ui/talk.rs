@@ -289,13 +289,19 @@ impl Island {
     /// Called on animation ticks: a finished reply moves to `Done`, and the overlay leaves
     /// when the chat opens (it shows the same reply) or another request takes over.
     pub(super) fn talk_tick(&mut self) -> Task<Message> {
+        if self.talk.visible() && self.presence.state() == super::State::Hidden {
+            // Fullscreen or locked: Bloop leaves, and nothing pending runs or is sent (a
+            // heard request's timer finds a newer generation; a wake still being heard is
+            // dropped when it arrives).
+            if self.talk.phase == Phase::Listening {
+                self.wake.cancelled = true;
+            }
+            return self.talk(Phase::Hidden);
+        }
         if !matches!(self.talk.phase, Phase::Replying | Phase::Done) {
             return Task::none();
         }
-        if self.is_open()
-            || self.request_id != self.talk.request
-            || self.presence.state() == super::State::Hidden
-        {
+        if self.is_open() || self.request_id != self.talk.request {
             return self.talk(Phase::Hidden);
         }
         if self.talk.phase == Phase::Replying && self.request.is_none() && self.reveal.is_none() {

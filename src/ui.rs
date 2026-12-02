@@ -5973,6 +5973,31 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_sends_bloop_away_and_nothing_pending_is_sent() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        let generation = app.talk_generation();
+        let _ = app.present(Event::Fullscreen(true));
+        let _ = app.update(Message::Tick(Instant::now()));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+        let _ = app.update(Message::Talk(talk::Action::Send(generation)));
+        assert!(app.request.is_none(), "the heard request isn't sent");
+        // Listening when fullscreen starts: the request that follows is dropped.
+        let _ = app.present(Event::Fullscreen(false));
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Woke)));
+        let _ = app.present(Event::Fullscreen(true));
+        let _ = app.update(Message::Tick(Instant::now()));
+        let _ = app.present(Event::Fullscreen(false));
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Request(
+            "what's a monad".into(),
+        ))));
+        assert_eq!(app.talk.phase, talk::Phase::Hidden);
+    }
+
+    #[test]
     fn a_heard_request_can_be_cancelled() {
         use wake::{Action, WakeEvent};
         let mut app = ready();

@@ -131,7 +131,9 @@ impl Island {
         match action {
             Action::From(session, event) => {
                 let current = self.wake.listener.is_some() && session == self.wake.session;
-                if current && self.config.wake_word {
+                // Paused (fullscreen, locked): an outcome still in flight is dropped too.
+                let listening = self.presence.state() != Presence::Hidden;
+                if current && self.config.wake_word && listening {
                     return self.wake_action(Action::Event(event));
                 }
                 Task::none()
