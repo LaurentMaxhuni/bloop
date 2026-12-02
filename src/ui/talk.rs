@@ -22,11 +22,17 @@ use iced::{
 use std::time::{Duration, Instant};
 
 /// The overlay while listening, repeating a request or saying something short.
-pub const SMALL: Size = Size::new(330.0, 112.0);
+pub const SMALL: Size = Size::new(360.0, 104.0);
 /// The overlay while a reply is on show.
-pub const LARGE: Size = Size::new(470.0, 200.0);
-/// Corner radius of the overlay's card.
-const RADIUS: f32 = 22.0;
+pub const LARGE: Size = Size::new(480.0, 196.0);
+/// Bloop's round badge (diameter); the speech bubble sits to its right.
+const BADGE: f32 = 92.0;
+/// Room between the badge and the bubble, where the bubble's tail points at Bloop.
+const TAIL: f32 = 12.0;
+/// Half the height of the tail where it meets the bubble.
+const TAIL_HALF: f32 = 9.0;
+/// Corner radius of the speech bubble.
+const RADIUS: f32 = 18.0;
 /// Gap between the bottom of the notch and the overlay.
 const GAP: f32 = 8.0;
 /// How long a heard request waits before it's sent, so a misheard one can be cancelled.
@@ -86,6 +92,8 @@ pub struct State {
     request: u64,
     /// When the current phase began, for the mascot's one-shot motions.
     since: Instant,
+    /// Bloop paused the media when woken; it plays again when he's done.
+    pub(super) paused_media: bool,
 }
 
 impl Default for State {
@@ -98,6 +106,7 @@ impl Default for State {
             generation: 0,
             request: 0,
             since: Instant::now(),
+            paused_media: false,
         }
     }
 }
@@ -165,12 +174,27 @@ impl Island {
         talk.since = Instant::now();
         talk.phase = phase;
         let generation = talk.generation;
+        let resume = if talk.phase == Phase::Hidden && std::mem::take(&mut talk.paused_media) {
+            self.media_control(platform::MediaControl::Play)
+        } else {
+            Task::none()
+        };
+        let talk = &mut self.talk;
         let timer = match &talk.phase {
             Phase::Heard(_) => after(SEND_AFTER, Action::Send(generation)),
             Phase::Said(..) => after(SAY_FOR, Action::Dismiss(generation)),
             _ => Task::none(),
         };
-        Task::batch([self.sync_talk(), timer])
+        Task::batch([self.sync_talk(), timer, resume])
+    }
+
+    /// Pauses what's playing so Bloop can hear and be heard; `talk(Phase::Hidden)` resumes it.
+    pub(super) fn pause_media_for_talk(&mut self) -> Task<Message> {
+        if self.talk.paused_media || !self.playing() {
+            return Task::none();
+        }
+        self.talk.paused_media = true;
+        self.media_control(platform::MediaControl::Pause)
     }
 
     pub(super) fn talk_action(&mut self, action: Action) -> Task<Message> {
@@ -308,13 +332,13 @@ impl Island {
         let centre = rect.x + rect.width / 2.0;
         // Just under the notch as it is now (a sliver after a wake, a pill while busy).
         let top = self.size_for(self.presence.shape()).height + GAP;
-        let outline = rounded_outline(size, RADIUS);
+        let outline = outlines(size);
         window::run(notch, platform::window_origin).then(move |origin| {
             let outline = outline.clone();
             match origin {
                 Some(origin) => window::run(id, move |w| {
                     platform::show_under(w, origin, centre, top, size);
-                    platform::shape(w, &outline);
+                    platform::shape_many(w, &outline);
                 })
                 .discard(),
                 None => Task::none(),
@@ -357,8 +381,8 @@ impl Island {
             blush: self.config.accent.rgb().map(|_| t.primary),
             look: self.config.look,
         })
-        .width(84)
-        .height(84);
+        .width(BADGE - 16.0)
+        .height(BADGE - 16.0);
         let muted = |words: String| text(words).size(13).color(t.muted_foreground);
         let dots = || {
             canvas(super::live::Dots {
@@ -414,46 +438,52 @@ impl Island {
             Phase::Said(_, words) if words.is_empty() => dots().into(),
             Phase::Said(_, words) => said(words.clone()),
         };
-        let bubble = mouse_area(
-            container(body)
-                .padding([10, 14])
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_y(Length::Fill)
-                .style(move |_: &Theme| container::Style {
-                    background: Some(Background::Color(t.secondary)),
-                    border: Border {
-                        radius: 16.0.into(),
-                        ..Border::default()
-                    },
-                    ..Default::default()
-                }),
-        )
-        .interaction(iced::mouse::Interaction::Pointer)
-        .on_press(Message::Talk(Action::OpenChat));
         let close = button(text("×").size(14).color(t.muted_foreground))
-            .padding([0, 6])
+            .padding([0, 4])
             .style(|_: &Theme, _| button::Style::default())
             .on_press(Message::Talk(Action::Close));
-        let card = row![
-            column![
-                Space::new().height(Length::Fill),
-                face,
-                Space::new().height(Length::Fill)
-            ],
-            canvas(Tail { color: t.secondary }).width(8).height(16),
-            bubble,
-            column![close, Space::new().height(Length::Fill)],
-        ]
-        .align_y(Alignment::Center)
-        .padding([10, 6]);
-        container(card)
+        // The window region (see `outlines`) cuts away everything but the badge and the
+        // bubble, so the desktop shows around them.
+        let bubble = mouse_area(
+            container(
+                row![
+                    container(body).width(Length::Fill).center_y(Length::Fill),
+                    close
+                ]
+                .height(Length::Fill),
+            )
+            .padding(iced::Padding {
+                top: 8.0,
+                right: 8.0,
+                bottom: 10.0,
+                left: 16.0,
+            })
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_: &Theme| container::Style {
+                background: Some(Background::Color(t.secondary)),
+                ..Default::default()
+            }),
+        )
+        .interaction(iced::mouse::Interaction::Pointer)
+        .on_press(Message::Talk(Action::OpenChat));
+        let badge = container(face)
+            .width(BADGE)
+            .height(BADGE)
+            .center(BADGE)
+            .style(move |_: &Theme| container::Style {
                 background: Some(Background::Color(t.background)),
                 ..Default::default()
-            })
+            });
+        let tail = column![
+            Space::new().height(BADGE / 2.0 - TAIL_HALF),
+            canvas(Tail { color: t.secondary })
+                .width(TAIL)
+                .height(2.0 * TAIL_HALF),
+        ];
+        row![badge, tail, bubble]
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 }
@@ -495,7 +525,7 @@ impl<M> canvas::Program<M> for Tail {
         let (w, h) = (bounds.width, bounds.height);
         let tail = canvas::Path::new(|p| {
             p.move_to(iced::Point::new(w + 1.0, 0.0));
-            p.line_to(iced::Point::new(0.0, h / 2.0));
+            p.line_to(iced::Point::new(3.0, h / 2.0));
             p.line_to(iced::Point::new(w + 1.0, h));
             p.close();
         });
@@ -523,24 +553,36 @@ pub fn plain(reply: &str) -> String {
     out.trim_end().to_owned()
 }
 
-/// The outline of a rounded rectangle of `size`, as a polygon for a window region.
-pub fn rounded_outline(size: Size, radius: f32) -> Vec<(f32, f32)> {
-    let r = radius.min(size.width / 2.0).min(size.height / 2.0);
+/// The window region of an overlay of `size`, in logical units: Bloop's round badge, and the
+/// speech bubble (a rounded rectangle) with its tail pointing back at him.
+pub fn outlines(size: Size) -> Vec<Vec<(f32, f32)>> {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let c = BADGE / 2.0;
+    let badge = (0..48)
+        .map(|i| {
+            let a = TAU * i as f32 / 48.0;
+            (c + c * a.cos(), c + c * a.sin())
+        })
+        .collect();
+    let left = BADGE + TAIL;
+    let r = RADIUS.min((size.width - left) / 2.0).min(size.height / 2.0);
     let steps = 8;
-    let corners = [
-        (size.width - r, r, -std::f32::consts::FRAC_PI_2),
-        (size.width - r, size.height - r, 0.0),
-        (r, size.height - r, std::f32::consts::FRAC_PI_2),
-        (r, r, std::f32::consts::PI),
-    ];
-    let mut points = Vec::with_capacity(4 * (steps + 1));
-    for (cx, cy, start) in corners {
+    let arc = |points: &mut Vec<(f32, f32)>, cx: f32, cy: f32, start: f32| {
         for i in 0..=steps {
-            let a = start + std::f32::consts::FRAC_PI_2 * i as f32 / steps as f32;
+            let a = start + FRAC_PI_2 * i as f32 / steps as f32;
             points.push((cx + r * a.cos(), cy + r * a.sin()));
         }
-    }
-    points
+    };
+    let mut bubble = Vec::with_capacity(4 * (steps + 1) + 3);
+    arc(&mut bubble, size.width - r, r, -FRAC_PI_2);
+    arc(&mut bubble, size.width - r, size.height - r, 0.0);
+    arc(&mut bubble, left + r, size.height - r, FRAC_PI_2);
+    // Up the left edge, out to the tail's tip by the badge, and back.
+    bubble.push((left, c + TAIL_HALF));
+    bubble.push((BADGE + 3.0, c));
+    bubble.push((left, c - TAIL_HALF));
+    arc(&mut bubble, left + r, r, PI);
+    vec![badge, bubble]
 }
 
 /// The overlay's window: borderless, hidden until placed under the notch.
@@ -576,10 +618,12 @@ mod tests {
     }
 
     #[test]
-    fn rounded_outline_stays_inside_its_size() {
-        for (x, y) in rounded_outline(LARGE, RADIUS) {
-            assert!((-0.01..=LARGE.width + 0.01).contains(&x), "{x}");
-            assert!((-0.01..=LARGE.height + 0.01).contains(&y), "{y}");
+    fn outlines_stay_inside_their_size() {
+        for size in [SMALL, LARGE] {
+            for (x, y) in outlines(size).into_iter().flatten() {
+                assert!((-0.01..=size.width + 0.01).contains(&x), "{x}");
+                assert!((-0.01..=size.height + 0.01).contains(&y), "{y}");
+            }
         }
     }
 }

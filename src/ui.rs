@@ -6010,6 +6010,32 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_pauses_the_media_and_resumes_it_when_bloop_is_done() {
+        use wake::{Action, WakeEvent};
+        let mut app = ready();
+        app.now_playing.track = Some(platform::Track {
+            title: "Song".into(),
+            playing: true,
+            ..Default::default()
+        });
+        assert!(
+            !app.wake_paused(),
+            "media playing doesn't stop the listener"
+        );
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Woke)));
+        assert!(app.talk.paused_media);
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Missed)));
+        assert!(app.talk.paused_media, "still Bloop's turn");
+        let generation = app.talk_generation();
+        let _ = app.update(Message::Talk(talk::Action::Dismiss(generation)));
+        assert!(!app.talk.paused_media, "resumed when he's done");
+        // Nothing playing: nothing to pause or resume.
+        app.now_playing.track = None;
+        let _ = app.update(Message::Wake(Action::Event(WakeEvent::Woke)));
+        assert!(!app.talk.paused_media);
+    }
+
+    #[test]
     fn the_overlay_draws_every_phase() {
         let mut app = ready();
         let id = window::Id::unique();

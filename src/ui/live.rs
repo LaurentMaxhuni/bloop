@@ -424,7 +424,7 @@ impl Island {
         self.now.saturating_duration_since(self.born).as_secs_f32()
     }
 
-    fn playing(&self) -> bool {
+    pub(super) fn playing(&self) -> bool {
         self.now_playing.track.as_ref().is_some_and(|t| t.playing)
     }
 

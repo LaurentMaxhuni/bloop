@@ -383,6 +383,12 @@ impl Vad {
 /// If `heard` starts with the wake phrase ("hey bloop", also as whisper tends to hear it:
 /// "hey blue", "hi bloop", "okay blub"…), returns what followed it, possibly empty.
 pub fn wake_match(heard: &str) -> Option<String> {
+    wake_find(heard, 2)
+}
+
+/// Like `wake_match`, but the wake phrase may start at any of the first `starts` words
+/// (anywhere, for sound that never paused, such as speech over music).
+pub fn wake_find(heard: &str, starts: usize) -> Option<String> {
     let cleaned: String = heard
         .chars()
         .map(|c| {
@@ -395,7 +401,7 @@ pub fn wake_match(heard: &str) -> Option<String> {
         .collect();
     let words: Vec<&str> = cleaned.split_whitespace().collect();
     // Whisper sometimes adds a filler first ("Oh, hey bloop").
-    for start in 0..words.len().min(2) {
+    for start in 0..words.len().min(starts) {
         let (Some(greeting), Some(name)) = (words.get(start), words.get(start + 1)) else {
             break;
         };
@@ -429,6 +435,100 @@ pub fn wake_match(heard: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Longest piece of sound checked for the wake phrase at once. The listener's voice
+/// detector cuts longer sound (a long request, talk over music) into pieces of this length,
+/// so none of it is skipped and the wake phrase is found within a few seconds.
+pub const WAKE_CHUNK_SECS: f32 = 4.0;
+
+/// What the wake listener made of the sound so far.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// "Hey bloop": listening for the request (or for the rest of it).
+    Woke,
+    /// What was asked after the wake phrase.
+    Request(String),
+    /// Woke, but nothing usable followed.
+    Missed,
+}
+
+/// The wake listener's decisions, burst by burst, kept apart from the microphone and the
+/// model so they can be tested. `transcribe(samples, prompt)` turns a burst into text;
+/// the prompt is `Some("Hey bloop.")` when checking for the wake phrase.
+#[derive(Debug, Default)]
+pub struct Waker {
+    /// Woke on a bare "Hey bloop"; the next burst is the request.
+    awaiting: bool,
+    /// The request so far, while it is still being spoken (pieces cut at the chunk length).
+    collecting: Option<String>,
+}
+
+/// A request this long is enough; past it, collecting stops.
+const LONGEST_REQUEST: usize = 1_000;
+
+impl Waker {
+    /// Woke and waiting for (more of) the request. The caller times this out.
+    pub fn waiting(&self) -> bool {
+        self.awaiting || self.collecting.is_some()
+    }
+
+    pub fn burst(
+        &mut self,
+        burst: &[f32],
+        mut transcribe: impl FnMut(&[f32], Option<&str>) -> Result<String, String>,
+    ) -> Result<Option<Heard>, String> {
+        // A full-length piece was cut from sound that hadn't paused: more is coming.
+        let cut = burst.len() >= (WAKE_CHUNK_SECS * SAMPLE_RATE as f32) as usize;
+        if self.waiting() {
+            let mut request = self.collecting.take().unwrap_or_default();
+            self.awaiting = false;
+            let more = transcribe(burst, None)?;
+            if !request.is_empty() && !more.is_empty() {
+                request.push(' ');
+            }
+            request.push_str(more.trim());
+            if cut && request.len() < LONGEST_REQUEST {
+                self.collecting = Some(request);
+                return Ok(None);
+            }
+            return Ok(Some(finish(request)));
+        }
+        let heard = transcribe(burst, Some("Hey bloop."))?;
+        let Some(rest) = wake_find(&heard, if cut { usize::MAX } else { 2 }) else {
+            return Ok(None);
+        };
+        if cut {
+            // Still talking: the rest of the request comes in the next pieces.
+            self.collecting = Some(rest);
+            return Ok(Some(Heard::Woke));
+        }
+        if enough(&rest) {
+            return Ok(Some(Heard::Request(rest)));
+        }
+        self.awaiting = true;
+        Ok(Some(Heard::Woke))
+    }
+
+    /// The wait for the request ran out: send what was heard, or say nothing was.
+    pub fn timeout(&mut self) -> Option<Heard> {
+        let was_waiting = self.waiting();
+        self.awaiting = false;
+        let request = self.collecting.take().unwrap_or_default();
+        was_waiting.then(|| finish(request))
+    }
+}
+
+fn enough(request: &str) -> bool {
+    request.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+}
+
+fn finish(request: String) -> Heard {
+    if enough(&request) {
+        Heard::Request(request)
+    } else {
+        Heard::Missed
+    }
 }
 
 /// Whether this build can transcribe.
@@ -467,6 +567,70 @@ mod wake_tests {
         let segments = vad.push(&tone(5.0, 0.3));
         assert!(!segments.is_empty());
         assert!(segments.iter().all(|s| s.len() <= 2 * 16_000 + FRAME));
+    }
+
+    /// A fake model: each burst is a test sentence, one sample per character.
+    fn said(text: &str) -> Vec<f32> {
+        text.chars().map(|c| c as u32 as f32).collect()
+    }
+
+    fn hear(waker: &mut Waker, text: &str, cut: bool) -> Option<Heard> {
+        let mut samples = said(text);
+        if cut {
+            samples.resize((WAKE_CHUNK_SECS * SAMPLE_RATE as f32) as usize, 0.0);
+        }
+        waker
+            .burst(&samples, |s, _| {
+                Ok(s.iter()
+                    .take_while(|&&x| x != 0.0)
+                    .map(|&x| char::from_u32(x as u32).unwrap())
+                    .collect())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn the_waker_hears_short_long_and_split_requests() {
+        let mut w = Waker::default();
+        assert_eq!(hear(&mut w, "the blue jacket", false), None);
+        assert_eq!(
+            hear(&mut w, "Hey bloop, what's a monad?", false),
+            Some(Heard::Request("what's a monad?".into()))
+        );
+        // A bare wake, then the request.
+        assert_eq!(hear(&mut w, "Hey bloop.", false), Some(Heard::Woke));
+        assert!(w.waiting());
+        assert_eq!(
+            hear(&mut w, "Tell me a joke.", false),
+            Some(Heard::Request("Tell me a joke.".into()))
+        );
+        // A long request is cut into pieces and joined, not skipped.
+        assert_eq!(
+            hear(&mut w, "Hey bloop, can you explain", true),
+            Some(Heard::Woke)
+        );
+        assert_eq!(hear(&mut w, "what a monad is in", true), None);
+        assert_eq!(
+            hear(&mut w, "simple terms?", false),
+            Some(Heard::Request(
+                "can you explain what a monad is in simple terms?".into()
+            ))
+        );
+        // Over music the wake phrase can be anywhere in a piece.
+        assert_eq!(
+            hear(&mut w, "la la love you hey bloop", true),
+            Some(Heard::Woke)
+        );
+        assert_eq!(w.timeout(), Some(Heard::Missed));
+        assert_eq!(w.timeout(), None);
+        // A pause mid-request: what was heard so far is sent.
+        assert_eq!(
+            hear(&mut w, "Hey bloop, what time", true),
+            Some(Heard::Woke)
+        );
+        assert_eq!(w.timeout(), Some(Heard::Request("what time".into())));
+        // Not at the start of a burst that began after a pause: no wake.
+        assert_eq!(hear(&mut w, "I said hey bloop yesterday", false), None);
     }
 
     #[test]

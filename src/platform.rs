@@ -587,6 +587,62 @@ pub fn shape(window: &dyn iced::window::Window, outline: &[(f32, f32)]) {
     }
 }
 
+/// Clips the window to the union of `outlines` (logical units), like `shape` for several
+/// separate pieces (the voice overlay's badge and bubble).
+pub fn shape_many(window: &dyn iced::window::Window, outlines: &[Vec<(f32, f32)>]) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{
+                CombineRgn, CreatePolygonRgn, DeleteObject, RGN_OR, SetWindowRgn, WINDING,
+            },
+            UI::HiDpi::GetDpiForWindow,
+        };
+        let Some(hwnd) = hwnd_of(window) else {
+            return;
+        };
+        // SAFETY: hwnd is a live window of this process.
+        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        let mut region = None;
+        for outline in outlines {
+            let points: Vec<POINT> = outline
+                .iter()
+                .map(|&(x, y)| POINT {
+                    x: (x * scale).round() as i32,
+                    y: (y * scale).round() as i32,
+                })
+                .collect();
+            // SAFETY: the slice is a valid, initialized POINT array for the call's duration.
+            let piece = unsafe { CreatePolygonRgn(&points, WINDING) };
+            if piece.is_invalid() {
+                continue;
+            }
+            match region {
+                None => region = Some(piece),
+                Some(all) => {
+                    // SAFETY: both regions are ours and valid; `all` receives the union.
+                    unsafe { CombineRgn(Some(all), Some(all), Some(piece), RGN_OR) };
+                    // SAFETY: `piece` is ours and no longer needed.
+                    let _ = unsafe { DeleteObject(piece.into()) };
+                }
+            }
+        }
+        let Some(region) = region else {
+            return;
+        };
+        // SAFETY: on success the system takes ownership of the region; on failure we free it.
+        if unsafe { SetWindowRgn(hwnd, Some(region), true) } == 0 {
+            // SAFETY: the region was not adopted by the window, so it is still ours.
+            let _ = unsafe { DeleteObject(region.into()) };
+        }
+    }
+    #[cfg(not(windows))]
+    if let Some(first) = outlines.first() {
+        shape(window, first);
+    }
+}
+
 /// Linux: how this copy takes an update (replace its AppImage, or only link to the release).
 #[cfg(target_os = "linux")]
 fn linux_install_mode() -> bloop::linux_update::InstallMode {
@@ -1599,6 +1655,9 @@ pub enum MediaControl {
     /// Re-read everything (the panel opened).
     Refresh,
     TogglePlay,
+    /// Pause and play (not toggle): "Hey bloop" pauses what's playing and resumes it after.
+    Pause,
+    Play,
     Next,
     Previous,
     SetVolume(f32),
@@ -1677,6 +1736,8 @@ fn media_loop(
                 (MediaControl::TogglePlay, Some(s)) => {
                     s.TryTogglePlayPauseAsync()?.join().map(drop)
                 }
+                (MediaControl::Pause, Some(s)) => s.TryPauseAsync()?.join().map(drop),
+                (MediaControl::Play, Some(s)) => s.TryPlayAsync()?.join().map(drop),
                 (MediaControl::Next, Some(s)) => s.TrySkipNextAsync()?.join().map(drop),
                 (MediaControl::Previous, Some(s)) => s.TrySkipPreviousAsync()?.join().map(drop),
                 (MediaControl::SetVolume(level), _) => {
@@ -2043,7 +2104,8 @@ impl Listener {
                         std::thread::park();
                         continue;
                     }
-                    let mut vad = bloop::dictation::Vad::new(700, 15.0);
+                    let mut vad =
+                        bloop::dictation::Vad::new(700, bloop::dictation::WAKE_CHUNK_SECS);
                     let (ready_tx, _ready_rx) = std::sync::mpsc::channel();
                     let result = capture(&stop_flag, &ready_tx, &mut |samples| {
                         for segment in vad.push(samples) {

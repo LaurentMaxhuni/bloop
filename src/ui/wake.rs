@@ -4,8 +4,9 @@
 //!
 //! Quick commands ("remind me…", "todo…") run locally. Anything else shows in Bloop's voice
 //! overlay (`talk.rs`) for a moment with a Cancel button and is then sent to the chat's model;
-//! the overlay shows Bloop thinking, then saying the reply. Listening pauses in fullscreen,
-//! while dictating and while music plays.
+//! the overlay shows Bloop thinking, then saying the reply. Listening pauses in fullscreen
+//! and while dictating. It keeps listening while media plays, and a wake pauses the media
+//! until Bloop is done (`talk.rs` resumes it).
 
 use super::{Island, Message, dictation::Phase, live::Notice, talk};
 use crate::mascot::Mood;
@@ -13,10 +14,7 @@ use crate::{platform, presence::Event, presence::State as Presence};
 use bloop::dictation;
 use iced::Task;
 
-/// Longest burst checked for the wake phrase.
-#[cfg(feature = "dictation")]
-const WAKE_MAX_SAMPLES: usize = 4 * dictation::SAMPLE_RATE as usize;
-/// How long to wait for the request after a bare "Hey bloop".
+/// How long to wait for (more of) the request after "Hey bloop".
 #[cfg(feature = "dictation")]
 const AWAIT_REQUEST: std::time::Duration = std::time::Duration::from_secs(8);
 
@@ -53,15 +51,11 @@ impl Island {
             .then(|| dictation::model_path(dir, dictation::Model::Tiny))
     }
 
-    /// Fullscreen or locked, dictating, or music playing: the microphone closes.
-    fn wake_paused(&self) -> bool {
-        self.presence.state() == Presence::Hidden
-            || self.dictation.phase != Phase::Idle
-            || self
-                .now_playing
-                .track
-                .as_ref()
-                .is_some_and(|track| track.playing)
+    /// Fullscreen or locked, or dictating: the microphone closes. Media playing doesn't
+    /// pause it (a browser tab playing counts, so it would hardly ever listen); a wake
+    /// pauses the media instead.
+    pub(super) fn wake_paused(&self) -> bool {
+        self.presence.state() == Presence::Hidden || self.dictation.phase != Phase::Idle
     }
 
     /// Updates only the pause state (cheap; called on media and dictation changes).
@@ -153,7 +147,10 @@ impl Island {
                 let sync = self.sync_wake();
                 Task::batch([save, fetch, hide, sync])
             }
-            Action::Event(WakeEvent::Woke) => self.talk(talk::Phase::Listening),
+            Action::Event(WakeEvent::Woke) => {
+                let hush = self.pause_media_for_talk();
+                Task::batch([hush, self.talk(talk::Phase::Listening)])
+            }
             Action::Event(WakeEvent::Request(text)) => {
                 let command = bloop::companion::parse_command(
                     &text,
@@ -172,7 +169,8 @@ impl Island {
                     return Task::batch([run, self.talk(said)]);
                 }
                 // Shown for a moment with Cancel, then sent (see `talk::SEND_AFTER`).
-                self.talk(talk::Phase::Heard(text))
+                let hush = self.pause_media_for_talk();
+                Task::batch([hush, self.talk(talk::Phase::Heard(text))])
             }
             Action::Event(WakeEvent::Missed) => self.talk(talk::Phase::Said(
                 Mood::Oops,
@@ -195,7 +193,8 @@ impl Island {
     }
 }
 
-/// The wake thread: keeps the model loaded and checks each speech burst.
+/// The wake thread: keeps the model loaded and checks each speech burst (`dictation::Waker`
+/// makes the decisions).
 #[cfg(feature = "dictation")]
 fn wake_loop(
     model: &std::path::Path,
@@ -203,6 +202,7 @@ fn wake_loop(
     segments: &std::sync::mpsc::Receiver<Result<Vec<f32>, String>>,
     events: &tokio::sync::mpsc::UnboundedSender<WakeEvent>,
 ) {
+    use dictation::Heard;
     use std::sync::mpsc::RecvTimeoutError;
     let send = |event| events.send(event).is_ok();
     let engine = match dictation::Engine::load(model) {
@@ -212,43 +212,29 @@ fn wake_loop(
             return;
         }
     };
-    let mut awaiting: Option<std::time::Instant> = None;
+    let mut waker = dictation::Waker::default();
     loop {
-        let next = match awaiting {
-            Some(deadline) => {
-                segments.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            }
-            None => segments.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        let next = if waker.waiting() {
+            segments.recv_timeout(AWAIT_REQUEST)
+        } else {
+            segments.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
-        let alive = match next {
-            Err(RecvTimeoutError::Timeout) => {
-                awaiting = None;
-                send(WakeEvent::Missed)
-            }
+        let heard = match next {
+            Err(RecvTimeoutError::Timeout) => Ok(waker.timeout()),
             Err(RecvTimeoutError::Disconnected) => return,
-            Ok(Err(error)) => send(WakeEvent::Error(error)),
-            Ok(Ok(burst)) if awaiting.is_some() => {
-                awaiting = None;
-                match engine.transcribe(&burst, language, None, 4) {
-                    Ok(text) if !text.is_empty() => send(WakeEvent::Request(text)),
-                    Ok(_) => send(WakeEvent::Missed),
-                    Err(error) => send(WakeEvent::Error(error)),
-                }
-            }
-            Ok(Ok(burst)) if burst.len() > WAKE_MAX_SAMPLES => true,
-            Ok(Ok(burst)) => match engine.transcribe(&burst, language, Some("Hey bloop."), 2) {
-                Ok(heard) => match dictation::wake_match(&heard) {
-                    Some(rest) if rest.chars().filter(|c| c.is_alphanumeric()).count() >= 2 => {
-                        send(WakeEvent::Request(rest))
-                    }
-                    Some(_) => {
-                        awaiting = Some(std::time::Instant::now() + AWAIT_REQUEST);
-                        send(WakeEvent::Woke)
-                    }
-                    None => true,
-                },
-                Err(error) => send(WakeEvent::Error(error)),
-            },
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(burst)) => waker.burst(&burst, |samples, prompt| {
+                // The wake check runs on every burst, so it uses fewer threads.
+                let threads = if prompt.is_some() { 2 } else { 4 };
+                engine.transcribe(samples, language, prompt, threads)
+            }),
+        };
+        let alive = match heard {
+            Ok(None) => true,
+            Ok(Some(Heard::Woke)) => send(WakeEvent::Woke),
+            Ok(Some(Heard::Request(text))) => send(WakeEvent::Request(text)),
+            Ok(Some(Heard::Missed)) => send(WakeEvent::Missed),
+            Err(error) => send(WakeEvent::Error(error)),
         };
         if !alive {
             return;
