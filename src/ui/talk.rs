@@ -134,7 +134,11 @@ impl Island {
     /// Debug builds: shows the overlay in one phase, for screenshots without a microphone.
     #[cfg(debug_assertions)]
     pub(super) fn debug_talk(&mut self, phase: &str) -> Task<Message> {
-        let reply = "Sure! A monad is a way to chain steps that carry some context, like                      \"maybe there's no value\" or \"this can fail\". Each step gets the plain                      value and returns a wrapped one, and bind glues them together.";
+        let reply = concat!(
+            "Sure! A monad is a way to chain steps that carry some context, like ",
+            "\"maybe there's no value\" or \"this can fail\". Each step gets the plain value ",
+            "and returns a wrapped one, and bind glues them together."
+        );
         let phase = match phase {
             "listening" => Phase::Listening,
             "heard" => Phase::Heard("what's a monad, in one paragraph?".into()),
