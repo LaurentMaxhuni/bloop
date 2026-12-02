@@ -10,7 +10,7 @@ use super::{Island, Message};
 use crate::{
     mascot::{Mascot, Mood},
     platform,
-    presence::{Event, Shape},
+    presence::Event,
     style::Tokens,
 };
 use bloop::model::MAX_PROMPT;
@@ -27,7 +27,7 @@ pub const SMALL: Size = Size::new(330.0, 112.0);
 pub const LARGE: Size = Size::new(470.0, 200.0);
 /// Corner radius of the overlay's card.
 const RADIUS: f32 = 22.0;
-/// Gap between the bottom of the compact notch and the overlay.
+/// Gap between the bottom of the notch and the overlay.
 const GAP: f32 = 8.0;
 /// How long a heard request waits before it's sent, so a misheard one can be cancelled.
 pub const SEND_AFTER: Duration = Duration::from_millis(1400);
@@ -261,7 +261,10 @@ impl Island {
         if !matches!(self.talk.phase, Phase::Replying | Phase::Done) {
             return Task::none();
         }
-        if self.is_open() || self.request_id != self.talk.request {
+        if self.is_open()
+            || self.request_id != self.talk.request
+            || self.presence.state() == super::State::Hidden
+        {
             return self.talk(Phase::Hidden);
         }
         if self.talk.phase == Phase::Replying && self.request.is_none() && self.reveal.is_none() {
@@ -303,7 +306,8 @@ impl Island {
         // Centred under the notch, wherever the notch sits on its screen.
         let rect = self.notch_rect();
         let centre = rect.x + rect.width / 2.0;
-        let top = self.size_for(Shape::Compact).height + GAP;
+        // Just under the notch as it is now (a sliver after a wake, a pill while busy).
+        let top = self.size_for(self.presence.shape()).height + GAP;
         let outline = rounded_outline(size, RADIUS);
         window::run(notch, platform::window_origin).then(move |origin| {
             let outline = outline.clone();

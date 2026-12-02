@@ -2261,6 +2261,7 @@ pub fn hide_bubble(window: &dyn iced::window::Window) {
 
 /// Where a window sits on screen: its top-left corner in physical pixels and its scale.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Origin {
     pub x: i32,
     pub y: i32,
@@ -2304,8 +2305,12 @@ pub fn show_under(
 ) {
     #[cfg(windows)]
     {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            },
+            UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos},
         };
         let Some(hwnd) = hwnd_of(window) else {
             return;
@@ -2315,8 +2320,25 @@ pub fn show_under(
             (size.width * s).round() as i32,
             (size.height * s).round() as i32,
         );
-        let x = notch.x + ((centre - size.width / 2.0) * s).round() as i32;
-        let y = notch.y + (top * s).round() as i32;
+        let mut x = notch.x + ((centre - size.width / 2.0) * s).round() as i32;
+        let mut y = notch.y + (top * s).round() as i32;
+        // Keep it on the notch's screen (a notch at the left or right edge would push it off).
+        let anchor = POINT {
+            x: notch.x + (centre * s).round() as i32,
+            y: notch.y,
+        };
+        // SAFETY: plain value arguments.
+        let monitor = unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a valid MONITORINFO with cbSize set.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            let work = info.rcWork;
+            x = x.clamp(work.left, (work.right - w).max(work.left));
+            y = y.clamp(work.top, (work.bottom - h).max(work.top));
+        }
         // SAFETY: hwnd is live; NOACTIVATE keeps the foreground window where it is.
         let _ = unsafe {
             SetWindowPos(

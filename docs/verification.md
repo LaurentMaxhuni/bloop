@@ -1231,3 +1231,15 @@ Not checked:
 - In dictation builds, switching "Hey bloop" on without the Fast model starts the download
   (`wake_toggle_without_a_model_explains_and_does_not_listen`).
 - Unit tests: `talk::plain` and `talk::rounded_outline`.
+- On screen (Windows 11, 1920×1080 at 100 %, debug build, `BLOOP_DEBUG_TALK`): the listening,
+  heard (with Cancel), thinking and finished-reply phases each showed as a dark card centred
+  under the notch, with Bloop and the speech bubble, over a maximized browser that kept focus.
+  The "Didn't catch that" line had already gone when its screenshot was taken, 5 s in, which
+  matches its 2.6 s timeout.
+- Not verified:
+  - the real spoken wake → send path (needs the microphone and a dictation build);
+  - `--features dictation` builds and tests (no libclang on this machine; CI runs them);
+  - clicking Cancel, × and the bubble on the no-activate window;
+  - the move to Done and the auto-dismiss on screen;
+  - high DPI, a notch at the left or right edge (the clamp is untested), several monitors;
+  - Linux (no listener there, so no overlay).
