@@ -2259,6 +2259,81 @@ pub fn hide_bubble(window: &dyn iced::window::Window) {
     let _ = window;
 }
 
+/// Where a window sits on screen: its top-left corner in physical pixels and its scale.
+#[derive(Debug, Clone, Copy)]
+pub struct Origin {
+    pub x: i32,
+    pub y: i32,
+    pub scale: f32,
+}
+
+/// The on-screen origin of `window` (the notch), for placing the voice overlay under it.
+pub fn window_origin(window: &dyn iced::window::Window) -> Option<Origin> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::RECT, UI::HiDpi::GetDpiForWindow, UI::WindowsAndMessaging::GetWindowRect,
+        };
+        let hwnd = hwnd_of(window)?;
+        let mut rect = RECT::default();
+        // SAFETY: hwnd is a live window of this process; `rect` is a valid local.
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        // SAFETY: as above.
+        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        Some(Origin {
+            x: rect.left,
+            y: rect.top,
+            scale,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+/// Shows the voice overlay at `size` (logical), centred on `centre` and `top` logical units
+/// below `notch`'s origin, on top and without taking focus.
+pub fn show_under(
+    window: &dyn iced::window::Window,
+    notch: Origin,
+    centre: f32,
+    top: f32,
+    size: iced::Size,
+) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+        };
+        let Some(hwnd) = hwnd_of(window) else {
+            return;
+        };
+        let s = notch.scale;
+        let (w, h) = (
+            (size.width * s).round() as i32,
+            (size.height * s).round() as i32,
+        );
+        let x = notch.x + ((centre - size.width / 2.0) * s).round() as i32;
+        let y = notch.y + (top * s).round() as i32;
+        // SAFETY: hwnd is live; NOACTIVATE keeps the foreground window where it is.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = (window, notch, centre, top, size);
+}
+
 /// The window in front, to type dictated text back into it later.
 pub fn foreground_window() -> isize {
     #[cfg(windows)]

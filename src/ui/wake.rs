@@ -2,15 +2,16 @@
 //! microphone into speech bursts with a cheap voice detector; only bursts of up to 4 s reach
 //! the Fast (tiny) Whisper model, primed with "Hey bloop." to spell the name right.
 //!
-//! What follows the wake phrase never goes to a model by itself (a false wake would send
-//! room talk to the cloud): quick commands ("remind me…", "todo…") run locally, anything
-//! else lands in the prompt for the user to send. Listening pauses in fullscreen, while
-//! dictating and while music plays.
+//! Quick commands ("remind me…", "todo…") run locally. Anything else shows in Bloop's voice
+//! overlay (`talk.rs`) for a moment with a Cancel button and is then sent to the chat's model;
+//! the overlay shows Bloop thinking, then saying the reply. Listening pauses in fullscreen,
+//! while dictating and while music plays.
 
-use super::{Island, Message, dictation::Phase, live::Notice};
+use super::{Island, Message, dictation::Phase, live::Notice, talk};
+use crate::mascot::Mood;
 use crate::{platform, presence::Event, presence::State as Presence};
 use bloop::dictation;
-use iced::{Task, widget};
+use iced::Task;
 
 /// Longest burst checked for the wake phrase.
 #[cfg(feature = "dictation")]
@@ -123,56 +124,74 @@ impl Island {
         match action {
             Action::Toggle(on) => {
                 let save = self.apply_live(move |c| c.wake_word = on);
+                let mut fetch = Task::none();
                 if on && self.wake_model().is_none() {
-                    self.dictation.notice = "\"Hey bloop\" needs the Fast model (75 MB); \
-                                             it starts when the download finishes."
-                        .into();
+                    if dictation::AVAILABLE {
+                        // It can't listen without the Fast model: fetch it now (the user just
+                        // asked for this), and say so on the notch, not only on the Dictation
+                        // page.
+                        let said = "\"Hey bloop\" needs the Fast model (75 MB). Downloading it; \
+                                    listening starts when it's done.";
+                        self.dictation.notice = said.into();
+                        let peek = self.notify(Notice::Listening, said.into());
+                        let download = self.update(Message::Dictation(
+                            super::dictation::Action::Download(dictation::Model::Tiny),
+                        ));
+                        fetch = Task::batch([peek, download]);
+                    } else {
+                        self.dictation.notice =
+                            "\"Hey bloop\" needs the Fast model and a build with dictation.".into();
+                    }
                 }
+                let hide = if on {
+                    Task::none()
+                } else {
+                    // Turned off mid-conversation: let go of the overlay and any pin.
+                    let unpin = self.present(Event::Pin(None));
+                    Task::batch([unpin, self.talk(talk::Phase::Hidden)])
+                };
                 let sync = self.sync_wake();
-                return Task::batch([save, sync]);
+                Task::batch([save, fetch, hide, sync])
             }
-            Action::Event(WakeEvent::Woke) => {
-                return self.pin_notice(Notice::Listening, "Listening… what can I do?".into());
-            }
+            Action::Event(WakeEvent::Woke) => self.talk(talk::Phase::Listening),
             Action::Event(WakeEvent::Request(text)) => {
-                let unpin = self.present(Event::Pin(None));
                 let command = bloop::companion::parse_command(
                     &text,
                     bloop::model::unix_seconds(),
                     platform::utc_offset_secs(),
                 );
                 if let Some(command) = command {
+                    // Quick commands run here; Bloop says what was done.
+                    self.status.clear();
                     let run = self.run_command(command);
-                    return Task::batch([unpin, run]);
+                    let said = if self.status.is_empty() {
+                        talk::Phase::Hidden
+                    } else {
+                        talk::Phase::Said(Mood::Happy, self.status.clone())
+                    };
+                    return Task::batch([run, self.talk(said)]);
                 }
-                // Never sent by itself: the user reads it and presses Enter. Added after any
-                // draft rather than replacing it, and never into an edit of the last message.
-                self.editing = false;
-                if !self.input.is_empty() && !self.input.ends_with(' ') {
-                    self.input.push(' ');
-                }
-                self.input.push_str(&text);
-                self.status = "Heard you. Press Enter to send.".into();
-                let open = if self.is_open() {
-                    Task::none()
-                } else {
-                    self.present(Event::Shortcut)
-                };
-                return Task::batch([unpin, open, widget::operation::focus("prompt")]);
+                // Shown for a moment with Cancel, then sent (see `talk::SEND_AFTER`).
+                self.talk(talk::Phase::Heard(text))
             }
-            Action::Event(WakeEvent::Missed) => {
-                let unpin = self.present(Event::Pin(None));
-                let peek = self.notify(Notice::Listening, "Didn't catch that".into());
-                return Task::batch([unpin, peek]);
-            }
+            Action::Event(WakeEvent::Missed) => self.talk(talk::Phase::Said(
+                Mood::Oops,
+                "Sorry, I didn't catch that.".into(),
+            )),
             Action::Event(WakeEvent::Error(error)) => {
+                let hide = if self.talk.phase == talk::Phase::Listening {
+                    self.talk(talk::Phase::Hidden)
+                } else {
+                    Task::none()
+                };
                 if self.wake.error != error {
                     self.wake.error = error.clone();
-                    return self.notify(Notice::Error, format!("\"Hey bloop\": {error}"));
+                    let peek = self.notify(Notice::Error, format!("\"Hey bloop\": {error}"));
+                    return Task::batch([hide, peek]);
                 }
+                hide
             }
         }
-        Task::none()
     }
 }
 
