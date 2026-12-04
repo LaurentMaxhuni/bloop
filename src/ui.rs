@@ -56,7 +56,8 @@ use std::{
 /// Starting window size; `place_window` resizes it to `canvas_size` once it exists.
 pub const SLIVER: Size = Size::new(120.0, 5.0);
 /// Width of the concave curves where the notch meets the top of the screen.
-const SHOULDER: f32 = 10.0;
+const SHOULDER: f32 = 16.0;
+const COMPACT_SHOULDER: f32 = 10.0;
 /// Time between scheduled update checks.
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// First wait after a scheduled check or download fails; it doubles up to [`UPDATE_EVERY`].
@@ -2379,7 +2380,10 @@ impl Island {
             Shape::Compact => self.config.notch_width.compact(),
             Shape::Expanded if self.slides.panel == slides::Panel::Slides => {
                 let (w, _) = self.config.notch_width.compact();
-                (w + slides::EXTRA_WIDTH, slides::HEIGHT)
+                (
+                    w + slides::EXTRA_WIDTH,
+                    panel_height(slides::HEIGHT, self.work_height),
+                )
             }
             Shape::Expanded => {
                 let (w, h) = self.config.notch_width.panel();
@@ -2674,12 +2678,16 @@ impl Island {
     }
 
     fn corner_radius(&self) -> f32 {
-        (self.size().height / 2.0).min(26.0)
+        let height = self.size().height;
+        (15.0 + (height - 40.0).clamp(0.0, 80.0) * 0.1).min(height / 2.0)
     }
 
     /// Shoulders shrink with the notch so the 5 px sliver keeps its silhouette.
     fn shoulder(&self) -> f32 {
-        (self.size().height * 0.6).clamp(3.0, SHOULDER)
+        let height = self.size().height;
+        let expansion = ((height - 40.0) / 80.0).clamp(0.0, 1.0);
+        let max = COMPACT_SHOULDER + (SHOULDER - COMPACT_SHOULDER) * expansion;
+        (height * 0.6).clamp(3.0, max)
     }
 
     /// Keeps to the newest text, unless the user scrolled up to read something earlier.
@@ -2813,11 +2821,14 @@ impl Island {
             Shape::Expanded => self.panel_content(),
             Shape::Compact => self.pill_content(),
         };
-        // Content is laid out at its final size and revealed as the notch grows into it:
-        // it fades in over the last 40 % of the way and settles 6 px downward.
-        let (now, goal) = (rect.height.max(1.0), target.height.max(1.0));
-        let ratio = now.min(goal) / now.max(goal);
-        let shown = ((ratio - 0.6) / 0.4).clamp(0.0, 1.0);
+        // The expanded layout stays fixed and fades in as both axes make room for it.
+        // Compact controls can reappear while the larger shell is still folding away.
+        let shown = notch_reveal(shape, rect.size(), target);
+        let background = if self.light() {
+            t.background
+        } else {
+            iced::Color::from_rgb8(3, 3, 3)
+        };
         let notch = |fill: iced::Color, outline: Option<iced::Color>| {
             canvas(Notch {
                 fill,
@@ -2833,7 +2844,7 @@ impl Island {
             .width(target_rect.width)
             .height(target_rect.height)
             .padding(Padding {
-                top: 6.0 * (1.0 - shown),
+                top: 7.0 * (1.0 - shown),
                 ..Padding::ZERO
             });
         // Layers over the whole fixed canvas: the notch fill, the content at its final size,
@@ -2842,11 +2853,11 @@ impl Island {
         let outline = self.light().then_some(t.border);
         let veil = iced::Color {
             a: 1.0 - shown,
-            ..t.background
+            ..background
         };
         stack![
             Space::new().width(Length::Fill).height(Length::Fill),
-            place(rect, notch(t.background, None).into()),
+            place(rect, notch(background, None).into()),
             place(target_rect, content.into()),
             place(rect, notch(veil, outline).into()),
         ]
@@ -2925,8 +2936,8 @@ impl Island {
                 .padding(Padding {
                     top: 3.0,
                     bottom: 7.0,
-                    left: SHOULDER + 10.0,
-                    right: SHOULDER + 16.0,
+                    left: COMPACT_SHOULDER + 10.0,
+                    right: COMPACT_SHOULDER + 16.0,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -2961,8 +2972,8 @@ impl Island {
             .padding(Padding {
                 top: 5.0,
                 bottom: 9.0,
-                left: SHOULDER + 10.0,
-                right: SHOULDER + 18.0,
+                left: COMPACT_SHOULDER + 10.0,
+                right: COMPACT_SHOULDER + 18.0,
             })
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3567,10 +3578,26 @@ const PILL_TEXT: f32 = 12.0;
 /// A generous average advance of Segoe UI at [`PILL_TEXT`], in pixels per character.
 const PILL_CHAR: f32 = 5.6;
 
+fn notch_reveal(shape: Shape, size: Size, target: Size) -> f32 {
+    let fit = |now: f32, goal: f32| {
+        if shape == Shape::Expanded {
+            now.min(goal) / now.max(goal).max(1.0)
+        } else {
+            now / goal.max(1.0)
+        }
+    };
+    if size == target {
+        return 1.0;
+    }
+    let fit = fit(size.width, target.width).min(fit(size.height, target.height));
+    let progress = ((fit - 0.55) / 0.45).clamp(0.0, 1.0);
+    progress * progress * (3.0 - 2.0 * progress)
+}
+
 /// How many characters of status fit beside the mascot (and the wordmark) in a pill of
 /// `width`: the pill's padding, the 26 px mascot, the gaps and the ~38 px wordmark.
 fn pill_chars(width: f32, wordmark: bool) -> usize {
-    let used = SHOULDER * 2.0 + 28.0 + 26.0 + if wordmark { 16.0 + 38.0 } else { 8.0 };
+    let used = COMPACT_SHOULDER * 2.0 + 28.0 + 26.0 + if wordmark { 16.0 + 38.0 } else { 8.0 };
     ((width - used).max(0.0) / PILL_CHAR) as usize
 }
 
@@ -3597,9 +3624,10 @@ const MIN_PANEL_HEIGHT: f32 = 260.0;
 /// work area is a hard ceiling: the native window, the canvas and the region all stop there.
 fn panel_height(full: f32, work: Option<f32>) -> f32 {
     match work {
-        Some(work) if work - PANEL_GAP < full => {
-            (work - PANEL_GAP).max(MIN_PANEL_HEIGHT).min(work).max(0.0)
-        }
+        Some(work) if work - PANEL_GAP < full => (work - PANEL_GAP)
+            .max(MIN_PANEL_HEIGHT.min(full))
+            .min(work)
+            .max(0.0),
         _ => full,
     }
 }
@@ -4241,6 +4269,18 @@ mod tests {
     }
 
     #[test]
+    fn notch_reveal_waits_for_both_axes_and_restores_the_pill_during_collapse() {
+        let expanded = Size::new(460.0, 252.0);
+        let compact = Size::new(300.0, 40.0);
+        assert_eq!(
+            notch_reveal(Shape::Expanded, Size::new(240.0, 252.0), expanded),
+            0.0
+        );
+        assert_eq!(notch_reveal(Shape::Expanded, expanded, expanded), 1.0);
+        assert_eq!(notch_reveal(Shape::Compact, expanded, compact), 1.0);
+    }
+
+    #[test]
     fn first_frame_from_rest_is_a_real_frame_step() {
         let mut app = ready();
         app.config.reduce_motion = ReduceMotion::Off;
@@ -4365,6 +4405,8 @@ mod tests {
         // Below the floor the work area still wins: the native window stops there.
         assert_eq!(panel_height(full, Some(240.0)), 240.0);
         assert_eq!(canvas_height(full, Some(240.0)), 240.0);
+        assert_eq!(panel_height(slides::HEIGHT, Some(254.0)), slides::HEIGHT);
+        assert_eq!(panel_height(slides::HEIGHT, Some(240.0)), 240.0);
         for work in [
             0.0, 100.0, 200.0, 240.0, 259.0, 260.0, 267.0, 268.0, 300.0, 587.0, 588.0, 600.0,
             5000.0,

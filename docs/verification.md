@@ -1268,3 +1268,22 @@ Not checked:
 - Not verified: a human voice on a real microphone, real music through speakers, Brave
   actually pausing and resuming on `TryPauseAsync` and `TryPlayAsync`, and the new badge and
   bubble look on screen.
+
+## Notch lab and wake accuracy (2026-12-04)
+
+- Captured the native Now, Music and Controls tabs at the small notch width, plus Now
+  in light mode. The isolated Iced fixture used a sample media session and a scratch
+  data directory. Verified stable tab placement, selected states, the inset cards
+  and visible controls. Motion tests cover uneven frame spacing, reversal, reduced
+  motion and revealing the expanded layout only when both axes have opened.
+- Ran `cargo test --features dictation --test dictation wake_phrase_through_vad_and_tiny_model -- --ignored --nocapture`
+  with `BLOOP_WAKE_DIR` pointing to 20 WAV files and the cached Fast model. Two Windows
+  TTS voices supplied bare wakes, requests with and without a pause, quiet speech
+  and near misses. Sixteen clips ran in quiet and over a synthetic music bed. The
+  other four were attenuated further for the quiet-only check.
+- All 20 positive runs woke and all 16 negative runs stayed idle. The old path missed
+  all four quiet-only clips and falsely woke on both voices saying "Hey Black",
+  "Hey Blake" and "Hey, blind" in quiet. The intermediate spelling-hinted pass still
+  heard "Hey Blake" as "Hey Bloop".
+- Live microphone speech, real room noise, mixed DPI and frame pacing on other
+  displays were outside these fixture checks.

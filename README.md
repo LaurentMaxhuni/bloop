@@ -124,7 +124,7 @@ Desktop notes:
 - **Slides.** Hover the notch and click the pill to open three slides: **Now** (the time,
   date, the next reminder or focus session, and optionally the weather), **Music** (what's
   playing, with transport and volume) and **Controls** (focus timer, dictate, "Hey bloop",
-  theme, settings, chat). Switch with the dots, the mouse wheel or the arrow keys. The chat
+  theme, settings, chat). Switch with the labeled tabs, the mouse wheel or the arrow keys. The chat
   opens from the chat button, the shortcut or "Hey bloop", and its header has a button back to
   the slides.
 - **Music and volume.** When an app is playing media (Spotify, a browser tab, anything that

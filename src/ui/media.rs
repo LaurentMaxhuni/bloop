@@ -175,7 +175,7 @@ impl Island {
             container(card)
                 .padding([10, 12])
                 .width(Length::Fill)
-                .style(style::card(t, t.secondary))
+                .style(style::card(t, style::notch_surface(self.light())))
                 .into(),
         )
     }

@@ -547,6 +547,12 @@ idle"; the costs are measured and shown on the README.
   when am/pm follows. `merge_meridiem` joins a separate am/pm word onto the clock, and
   `wake_match` returns the request as heard instead of rebuilding it from words.
 
+**Wake accuracy (2026-12-04).** The wake pass now uses unprompted Fast Whisper
+transcripts. The old spelling prompt turned nearby names into "Bloop", and accepting
+every short "bl" word admitted unrelated speech. The matcher accepts a bounded set
+of spellings and close transcriptions. The adaptive voice detector can open on 60 ms
+of speech at an RMS floor of 0.003, which retains quieter first syllables for Whisper.
+
 ## Live activities and the dictation bubble (2026-12-01)
 
 The compact notch now works like a phone's dynamic island: a wing on each side of the words
@@ -588,6 +594,7 @@ reply. A click on a reminder or focus peek opens the slides.
   spring and re-cuts the region.
 - The clock ticks once a second only while the Now slide is open. Nothing ticks while the
   notch is closed.
+
 - **Weather is a new network connection,** so it is opt-in (off by default) and listed on
   the privacy page. The user chose approximate location from the IP address over typing a
   city. `weather::locate` asks ipapi.co once, when weather is turned on or on Refresh
@@ -599,6 +606,14 @@ reply. A click on a reminder or focus peek opens the slides.
   plumbing); a typed city with Open-Meteo's geocoder (one service fewer, more typing).
 - Debug builds accept `BLOOP_DEBUG_SLIDE=<n>` to open a slide at start, for screenshots
   without simulated input.
+
+### Notch lab layout and motion (2026-12-04)
+
+The redesigned slides use a tab bar and inset surfaces inside the 252 px home panel.
+The panel is 160 px wider than the pill and respects the work-area cap. The spring
+uses the closed-form critically damped solution so frame spacing does not change
+its trajectory. Both dimensions gate the expanded content reveal. The fixed native
+canvas, click-through region and reduce-motion snap still use the same drawn geometry.
 
 ## Bloop's voice overlay (2026-12-02)
 
