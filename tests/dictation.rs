@@ -1,4 +1,4 @@
-﻿//! Real dictation check (opt-in): downloads the tiny model through bloop's verified
+//! Real dictation check (opt-in): downloads the tiny model through bloop's verified
 //! downloader and transcribes a WAV file.
 //!
 //! `BLOOP_DICTATION_WAV=<16-bit PCM wav> cargo test --features dictation --test dictation -- --ignored`
@@ -92,6 +92,7 @@ async fn downloads_verifies_and_transcribes() {
 
 /// Wake phrase check (opt-in): every `pos-*.wav` in `BLOOP_WAKE_DIR` must wake bloop and every
 /// `neg-*.wav` must not, going through the same VAD and tiny-model pass the listener uses.
+/// Use `-quiet-only` in the name for clips intentionally attenuated below the music bed.
 #[tokio::test]
 #[ignore = "needs the tiny model (downloads it) and BLOOP_WAKE_DIR"]
 async fn wake_phrase_through_vad_and_tiny_model() {
@@ -119,15 +120,27 @@ async fn wake_phrase_through_vad_and_tiny_model() {
         .flatten()
         .map(|e| e.path())
         .collect();
+    files.retain(|p| {
+        let name = p.file_name().unwrap().to_string_lossy();
+        (name.starts_with("pos-") || name.starts_with("neg-")) && name.ends_with(".wav")
+    });
+    assert!(
+        !files.is_empty(),
+        "no pos-*.wav or neg-*.wav clips in {dir:?}"
+    );
     files.sort();
     // Each clip as the listener hears it: quiet, and again over music (a soft looping chord
     // that starts 3 s before the speech and doesn't stop), through the listener's own voice
     // detector settings and `dictation::Waker`.
+    let mut failures = Vec::new();
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let (samples, rate, channels) = read_wav(path.to_str().unwrap());
         let speech = dictation::to_whisper_input(&samples, rate, channels);
         for music in [false, true] {
+            if music && name.contains("-quiet-only") {
+                continue;
+            }
             let lead = if music { 3 * 16_000 } else { 16_000 };
             let mut audio = vec![0.0f32; lead];
             audio.extend(&speech);
@@ -153,9 +166,10 @@ async fn wake_phrase_through_vad_and_tiny_model() {
             let started = std::time::Instant::now();
             let mut results = Vec::new();
             for segment in vad.push_segments(&audio) {
+                let threads = if waker.waiting() { 4 } else { 2 };
                 let heard = waker
-                    .burst(&segment.samples, segment.continues, |s, prompt| {
-                        engine.transcribe(s, "en", prompt, if prompt.is_some() { 2 } else { 4 })
+                    .burst(&segment.samples, segment.continues, |s| {
+                        engine.transcribe(s, "en", threads)
                     })
                     .unwrap();
                 results.extend(heard);
@@ -171,10 +185,11 @@ async fn wake_phrase_through_vad_and_tiny_model() {
                 if music { " (music)" } else { "" },
                 started.elapsed()
             );
-            assert_eq!(woke, name.starts_with("pos-"), "{name}: {results:?}");
-            if name.starts_with("pos-") && !name.contains("bare") {
-                assert!(request.is_some(), "{name}: {results:?}");
+            let positive = name.starts_with("pos-");
+            if woke != positive || (positive && !name.contains("bare") && request.is_none()) {
+                failures.push(format!("{name} (music={music}): {results:?}"));
             }
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

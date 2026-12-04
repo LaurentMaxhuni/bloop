@@ -53,8 +53,7 @@ pub struct State {
 }
 
 impl Island {
-    /// The wake pass always uses Fast (tiny): larger models primed with "Hey bloop." tend to
-    /// leave the wake phrase out of what they write, so they'd never wake.
+    /// The wake pass uses Fast (tiny) to keep burst checks responsive on the CPU.
     pub(super) fn wake_model(&self) -> Option<std::path::PathBuf> {
         let dir = self.db_path.as_ref()?.parent()?;
         dictation::is_installed(dir, dictation::Model::Tiny)
@@ -256,11 +255,13 @@ fn wake_loop(
             Err(RecvTimeoutError::Timeout) => Ok(waker.timeout()),
             Err(RecvTimeoutError::Disconnected) => return,
             Ok(Err(error)) => Err(error),
-            Ok(Ok(burst)) => waker.burst(&burst.samples, burst.continues, |samples, prompt| {
+            Ok(Ok(burst)) => {
                 // The wake check runs on every burst, so it uses fewer threads.
-                let threads = if prompt.is_some() { 2 } else { 4 };
-                engine.transcribe(samples, language, prompt, threads)
-            }),
+                let threads = if waker.waiting() { 4 } else { 2 };
+                waker.burst(&burst.samples, burst.continues, |samples| {
+                    engine.transcribe(samples, language, threads)
+                })
+            }
         };
         let alive = match heard {
             Ok(None) => true,
