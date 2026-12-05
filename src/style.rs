@@ -280,6 +280,11 @@ pub fn scroll(t: Tokens) -> impl Fn(&Theme, scrollable::Status) -> scrollable::S
     }
 }
 
+/// The inset surface of the notch's tabs and cards.
+pub fn notch_surface(light: bool) -> Color {
+    hex(if light { 0xf5f5f5 } else { 0x151517 })
+}
+
 /// A shadcn card / alert surface.
 pub fn card(t: Tokens, fill: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {

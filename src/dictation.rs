@@ -234,13 +234,11 @@ impl Engine {
         Ok(Engine { context })
     }
 
-    /// Transcribes 16 kHz mono audio. `language` is a whisper code (`en`, …) or `auto`;
-    /// `prompt` nudges spelling (the wake pass uses "Hey bloop.").
+    /// Transcribes 16 kHz mono audio. `language` is a whisper code (`en`, …) or `auto`.
     pub fn transcribe(
         &self,
         audio: &[f32],
         language: &str,
-        prompt: Option<&str>,
         threads: usize,
     ) -> Result<String, String> {
         use whisper_rs::{FullParams, SamplingStrategy};
@@ -257,9 +255,6 @@ impl Engine {
         params.set_print_timestamps(false);
         params.set_no_timestamps(true);
         params.set_suppress_blank(true);
-        if let Some(prompt) = prompt {
-            params.set_initial_prompt(prompt);
-        }
         state
             .full(params, audio)
             .map_err(|e| format!("Transcription failed: {e}"))?;
@@ -283,7 +278,7 @@ pub fn transcribe(model: &Path, audio: &[f32], language: &str) -> Result<String,
     if audio.len() < MIN_SAMPLES {
         return Ok(String::new());
     }
-    Engine::load(model)?.transcribe(audio, language, None, dictation_threads())
+    Engine::load(model)?.transcribe(audio, language, dictation_threads())
 }
 
 #[cfg(not(feature = "dictation"))]
@@ -325,12 +320,12 @@ pub struct Segment {
     pub continues: bool,
 }
 
-/// Frames of speech needed to start a segment (90 ms).
-const START_FRAMES: u32 = 3;
+/// Frames of speech needed to start a segment (60 ms).
+const START_FRAMES: u32 = 2;
 /// Pre-roll kept before a segment starts (300 ms).
 const PREROLL: usize = 10 * FRAME;
 /// Quietest level ever treated as speech, whatever the room.
-const MIN_RMS: f32 = 0.006;
+const MIN_RMS: f32 = 0.003;
 
 impl Vad {
     /// `hangover_ms` of silence ends a segment; segments are cut at `max_secs`.
@@ -443,7 +438,11 @@ pub fn wake_find(heard: &str, starts: usize) -> Option<String> {
             greeting.as_str(),
             "hey" | "hi" | "ok" | "okay" | "yo" | "hay"
         );
-        let named = name.starts_with("bl") && name.len() <= 6;
+        // Tiny sometimes drops or substitutes Bloop's last consonant.
+        let named = matches!(
+            name.as_str(),
+            "bloop" | "bloo" | "bloup" | "blup" | "blub" | "bloob" | "blop" | "blue" | "blueb"
+        );
         if greets && named {
             // The rest as heard (keeping "6:30 p.m."): skip to the end of the name word.
             let mut seen = 0;
@@ -486,8 +485,8 @@ pub enum Heard {
 }
 
 /// The wake listener's decisions, burst by burst, kept apart from the microphone and the
-/// model so they can be tested. `transcribe(samples, prompt)` turns a burst into text;
-/// the prompt is `Some("Hey bloop.")` when checking for the wake phrase.
+/// model so they can be tested. Using an unprompted transcript avoids biasing similar
+/// greetings, such as "Hey Blake", toward the wake phrase.
 #[derive(Debug, Default)]
 pub struct Waker {
     /// Woke on a bare "Hey bloop"; the next burst is the request.
@@ -516,7 +515,7 @@ impl Waker {
         &mut self,
         burst: &[f32],
         continues: bool,
-        mut transcribe: impl FnMut(&[f32], Option<&str>) -> Result<String, String>,
+        transcribe: impl FnOnce(&[f32]) -> Result<String, String>,
     ) -> Result<Option<Heard>, String> {
         // A full-length piece was cut from sound that hadn't paused: more is coming.
         let cut = burst.len() >= (WAKE_CHUNK_SECS * SAMPLE_RATE as f32) as usize;
@@ -526,7 +525,7 @@ impl Waker {
         if self.waiting() {
             let mut request = self.collecting.take().unwrap_or_default();
             self.awaiting = false;
-            let more = transcribe(burst, None)?;
+            let more = transcribe(burst)?;
             if !request.is_empty() && !more.is_empty() {
                 request.push(' ');
             }
@@ -538,7 +537,7 @@ impl Waker {
             }
             return Ok(Some(finish(request)));
         }
-        let heard = transcribe(burst, Some("Hey bloop."))?;
+        let heard = transcribe(burst)?;
         // Joined to the previous piece's last words when the sound never paused.
         let joined = if carry.is_empty() {
             heard
@@ -631,6 +630,15 @@ mod wake_tests {
         assert!(segments.iter().all(|s| s.len() <= 2 * 16_000 + FRAME));
     }
 
+    #[test]
+    fn vad_keeps_quiet_speech_above_the_room_floor() {
+        let mut vad = Vad::new(700, WAKE_CHUNK_SECS);
+        assert!(vad.push(&tone(1.0, 0.001)).is_empty());
+        // A quiet two-frame onset must survive even if the rest falls below threshold.
+        assert!(vad.push(&tone(0.06, 0.006)).is_empty());
+        assert_eq!(vad.push(&tone(1.0, 0.001)).len(), 1);
+    }
+
     /// A fake model: each burst is a test sentence, one sample per character.
     fn said(text: &str) -> Vec<f32> {
         text.chars().map(|c| c as u32 as f32).collect()
@@ -649,7 +657,7 @@ mod wake_tests {
         }
         waker.test_after_cut = cut;
         waker
-            .burst(&samples, continues, |s, _| {
+            .burst(&samples, continues, |s| {
                 Ok(s.iter()
                     .take_while(|&&x| x != 0.0)
                     .map(|&x| char::from_u32(x as u32).unwrap())
@@ -751,6 +759,7 @@ mod wake_tests {
             wake_match("Hey Blue, remind me at 6 to call Sam."),
             Some("remind me at 6 to call Sam.".into())
         );
+        assert_eq!(wake_match("Hey, Blueb."), Some(String::new()));
         assert_eq!(
             wake_match("Oh, hey bloop what's the time"),
             Some("what's the time".into())
@@ -765,6 +774,11 @@ mod wake_tests {
             "hey there bloop",
             "the blue jacket",
             "hey blueberry pancakes",
+            "hey Black, hold the door",
+            "hey Blake, how are you?",
+            "hey, blind review starts today",
+            "hey, blood pressure is normal",
+            "hi Blair, see you later",
         ] {
             assert_eq!(wake_match(miss), None, "{miss}");
         }

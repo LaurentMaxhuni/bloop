@@ -37,9 +37,6 @@ impl std::fmt::Display for Feel {
 
 /// Longest frame a step accounts for: after a stall the motion resumes, it doesn't jump.
 const MAX_DT: f32 = 1.0 / 30.0;
-/// Integration sub-step, small enough to stay stable for the stiffest preset.
-const SUB_STEP: f32 = 1.0 / 240.0;
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
     pub value: f32,
@@ -58,16 +55,14 @@ impl Spring {
 
     /// Advances by `dt` seconds (clamped) with stiffness `k` and critical damping.
     pub fn step(&mut self, k: f32, dt: f32) {
-        let mut left = dt.clamp(0.0, MAX_DT);
-        let damping = 2.0 * k.sqrt();
-        while left > 0.0 {
-            let h = left.min(SUB_STEP);
-            // Semi-implicit Euler: velocity first, then position with the new velocity.
-            let acceleration = k * (self.target - self.value) - damping * self.velocity;
-            self.velocity += acceleration * h;
-            self.value += self.velocity * h;
-            left -= h;
-        }
+        let dt = dt.clamp(0.0, MAX_DT);
+        // Closed-form critical damping keeps the trajectory independent of frame spacing.
+        let frequency = k.sqrt();
+        let offset = self.value - self.target;
+        let slope = self.velocity + frequency * offset;
+        let decay = (-frequency * dt).exp();
+        self.value = self.target + (offset + slope * dt) * decay;
+        self.velocity = (self.velocity - frequency * slope * dt) * decay;
         if self.settled() {
             self.snap();
         }
@@ -177,6 +172,22 @@ mod tests {
         // Momentum carries it on briefly instead of snapping back.
         assert!(next_step > 0.0, "jumped backwards: {next_step}");
         assert!(next_step < last_step * 1.5);
+    }
+
+    #[test]
+    fn frame_spacing_does_not_change_the_trajectory() {
+        let mut fixed = Spring::new(40.0);
+        fixed.target = 252.0;
+        let mut uneven = fixed;
+        let k = Feel::Smooth.stiffness();
+        for _ in 0..9 {
+            fixed.step(k, 1.0 / 60.0);
+        }
+        for dt in [0.03, 0.01, 0.025, 0.015, 0.02, 0.02, 0.03] {
+            uneven.step(k, dt);
+        }
+        assert!((fixed.value - uneven.value).abs() < 0.001);
+        assert!((fixed.velocity - uneven.velocity).abs() < 0.001);
     }
 
     #[test]

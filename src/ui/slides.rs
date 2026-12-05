@@ -11,8 +11,8 @@ use crate::{
 };
 use bloop::{companion, weather};
 use iced::{
-    Alignment, Element, Length, Padding, Task, Theme,
-    widget::{Space, button, column, container, mouse_area, row, text},
+    Alignment, Element, Length, Padding, Task,
+    widget::{Space, button, column, container, mouse_area, row, scrollable, text},
 };
 use std::time::Instant;
 
@@ -28,8 +28,8 @@ pub const SLIDES: usize = 3;
 const NOW: usize = 0;
 const MUSIC: usize = 1;
 /// The slides panel's height; its width is the pill's plus this.
-pub const HEIGHT: f32 = 208.0;
-pub const EXTRA_WIDTH: f32 = 140.0;
+pub const HEIGHT: f32 = 252.0;
+pub const EXTRA_WIDTH: f32 = 160.0;
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -200,39 +200,9 @@ impl Island {
     /// The slides panel: a header with the dots and buttons, then the current slide.
     pub(super) fn slides_content(&self) -> Element<'_, Message> {
         let t = self.tokens();
-        let dot = |i: usize| {
-            let on = self.slides.slide == i;
-            button(Space::new().width(if on { 16 } else { 6 }).height(6))
-                .padding(0)
-                .on_press(Message::Slides(Action::Show(i)))
-                .style(move |_: &Theme, status| button::Style {
-                    background: Some(
-                        iced::Color {
-                            a: if on {
-                                1.0
-                            } else if matches!(status, button::Status::Hovered) {
-                                0.6
-                            } else {
-                                0.3
-                            },
-                            ..t.foreground
-                        }
-                        .into(),
-                    ),
-                    border: iced::Border {
-                        radius: 3.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
-        };
-        let mut dots = row![].spacing(5).align_y(Alignment::Center);
-        for i in 0..SLIDES {
-            dots = dots.push(dot(i));
-        }
         let header = row![
             self.mascot(22.0),
-            dots,
+            text("bloop").size(17).font(MEDIUM),
             Space::new().width(Length::Fill),
             self.small_button(
                 Icon::MessagesSquare,
@@ -244,23 +214,49 @@ impl Island {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+        let mut tabs = row![].spacing(4);
+        for (index, label) in ["Now", "Music", "Controls"].into_iter().enumerate() {
+            let variant = match (index == self.slides.slide, self.light()) {
+                (true, true) => Variant::Outline,
+                (true, false) => Variant::Secondary,
+                (false, _) => Variant::Ghost,
+            };
+            tabs = tabs.push(
+                button(container(text(label).size(12).font(MEDIUM)).center_x(Length::Fill))
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .style(style::btn(t, variant))
+                    .on_press(Message::Slides(Action::Show(index))),
+            );
+        }
+        let tabs = container(tabs)
+            .padding(4)
+            .style(style::card(t, style::notch_surface(self.light())));
         let slide = match self.slides.slide {
             NOW => self.now_slide(),
             MUSIC => self.music_slide(),
             _ => self.controls_slide(),
         };
-        let body = mouse_area(container(slide).height(Length::Fill).center_y(Length::Fill))
-            .on_scroll(|delta| {
-                let d = match delta {
-                    iced::mouse::ScrollDelta::Lines { x, y } => x + y,
-                    iced::mouse::ScrollDelta::Pixels { x, y } => (x + y) / 40.0,
-                };
-                Message::Slides(Action::Step(if d > 0.0 { -1 } else { 1 }))
-            });
-        column![header, body]
-            .spacing(8)
+        let body: Element<'_, Message> = if self.size_for(Shape::Expanded).height < HEIGHT {
+            scrollable(slide)
+                .height(Length::Fill)
+                .style(style::scroll(t))
+                .into()
+        } else {
+            mouse_area(container(slide).height(Length::Fill))
+                .on_scroll(|delta| {
+                    let d = match delta {
+                        iced::mouse::ScrollDelta::Lines { x, y } => x + y,
+                        iced::mouse::ScrollDelta::Pixels { x, y } => (x + y) / 40.0,
+                    };
+                    Message::Slides(Action::Step(if d > 0.0 { -1 } else { 1 }))
+                })
+                .into()
+        };
+        column![header, tabs, body]
+            .spacing(10)
             .padding(Padding {
-                top: 8.0,
+                top: 12.0,
                 bottom: 14.0,
                 left: SHOULDER + 16.0,
                 right: SHOULDER + 16.0,
@@ -301,9 +297,7 @@ impl Island {
                     })
                     .width(16)
                     .height(16),
-                    text(super::fit_line(&next, 34).into_owned())
-                        .size(12)
-                        .wrapping(text::Wrapping::None),
+                    text(super::fit_line(&next, 48).into_owned()).size(12),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -355,9 +349,18 @@ impl Island {
                 .color(t.muted_foreground)
                 .into()
         };
-        row![left.width(Length::Fill), weather]
-            .align_y(Alignment::Center)
-            .into()
+        let surface = style::notch_surface(self.light());
+        let clock = container(left)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(12)
+            .style(style::card(t, surface));
+        let weather = container(weather)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(12)
+            .style(style::card(t, surface));
+        row![clock, weather].spacing(8).height(Length::Fill).into()
     }
 
     fn music_slide(&self) -> Element<'_, Message> {
@@ -371,13 +374,16 @@ impl Island {
                 .size(12)
                 .color(t.muted_foreground),
             )
-            .center_x(Length::Fill)
+            .width(Length::Fill)
+            .padding(12)
+            .style(style::card(t, style::notch_surface(self.light())))
             .into()
         })
     }
 
     fn controls_slide(&self) -> Element<'_, Message> {
-        let t = self.tokens();
+        let mut t = self.tokens();
+        t.secondary = style::notch_surface(self.light());
         let tile = |icon: Icon, label: String, on: bool, message: Message| {
             let glyph: Element<'_, Message> = if self.icons_ready {
                 text(icon.codepoint().to_string())
