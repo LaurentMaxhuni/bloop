@@ -1304,3 +1304,22 @@ Not checked:
   faster than it comes back, and snapping. Not seen on screen: that needs a real pointer.
 - Chat panel restyle: built and tested, but not captured on screen. The user was using
   the desktop, and their clicks dismissed the debug-opened notch.
+
+## Micro-animations everywhere (2026-12-09)
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass
+  (279 UI/binary tests, all library and integration tests).
+- New unit tests: a disabled button neither glows nor dips; filled buttons tint toward
+  the background; the switch knob slides and settles, snaps under reduce motion, and a
+  new switch in the same place doesn't slide; the focus ring fades in and out and the
+  focus probe sees focus; the tooltip waits out its delay, fades, and asks for frames only
+  while fading (none under reduce motion); a new page rises and settles, and snaps under
+  reduce motion; the hovered pill swells to compact + (6, 2), settles with no frames,
+  takes the click across its whole width, shrinks back when the pointer leaves (the
+  region is re-cut), swells again on return, snaps under reduce motion, and a peek never
+  swells.
+- Not seen on screen: none of it. The user's installed copy was running and the user was
+  at the desktop, so no build was launched and no pointer was simulated. Unchecked by eye:
+  the tints on light, dark and accent buttons, the knob's motion and colours, the ring
+  fade, the tooltip fade and rise, the page rise, and the pill swell's look and its
+  region.
