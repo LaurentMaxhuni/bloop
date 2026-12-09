@@ -286,10 +286,16 @@ impl Island {
         row![
             self.sidebar(),
             divider,
-            scrollable(container(page).padding(28).width(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(style::scroll(t)),
+            // A new page rises into place under a lifting veil (see `page`).
+            super::page::page(
+                scrollable(container(page).padding(28).width(Length::Fill))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(style::scroll(t)),
+                self.page as u64,
+                t.background,
+                !self.reduce_motion(),
+            ),
         ]
         .height(Length::Fill)
         .into()
@@ -775,13 +781,18 @@ impl Island {
             .push(field(
                 "Custom instructions",
                 column![
-                    text_editor(&self.instructions_editor)
-                        .on_action(Message::Instructions)
-                        .height(128)
-                        .padding(10)
-                        .size(14)
-                        .font(style::REGULAR)
-                        .style(style::editor(t)),
+                    super::focus::ring(
+                        text_editor(&self.instructions_editor)
+                            .on_action(Message::Instructions)
+                            .height(128)
+                            .padding(10)
+                            .size(14)
+                            .font(style::REGULAR)
+                            .style(style::editor_calm(t)),
+                        t.ring,
+                        style::RADIUS,
+                        !self.reduce_motion(),
+                    ),
                     row![
                         text("Tell Bloop about yourself or how to reply. Sent with every message.")
                             .size(12)
