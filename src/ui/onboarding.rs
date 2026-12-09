@@ -12,7 +12,7 @@ use bloop::{
 };
 use iced::{
     Alignment, Color, Element, Length,
-    widget::{Space, button, canvas, column, container, pick_list, row, scrollable, text, toggler},
+    widget::{Space, button, canvas, column, container, pick_list, row, scrollable, text},
 };
 
 /// Widest the setup column grows in the window, in logical pixels.
@@ -56,7 +56,7 @@ impl Island {
     pub(super) fn autostart_toggle(&self) -> Element<'_, Message> {
         let t = self.tokens();
         let mut control = column![
-            toggler(self.autostart)
+            self.switch(self.autostart)
                 .label(if cfg!(target_os = "linux") {
                     "Start on login"
                 } else {
@@ -296,7 +296,7 @@ impl Island {
         let preview = |light: bool| {
             let p = Tokens::new(light);
             let selected = self.config.theme != ThemeChoice::System && self.light() == light;
-            button(
+            let button = button(
                 column![
                     container(mini_notch(
                         p.background,
@@ -316,15 +316,16 @@ impl Island {
                 .align_x(Alignment::Center),
             )
             .padding(8)
-            .width(Length::FillPortion(1))
-            .style(style::btn(
-                self.tokens(),
+            .width(Length::FillPortion(1));
+            self.pressable(
+                button,
                 if selected {
                     Variant::Secondary
                 } else {
                     Variant::Ghost
                 },
-            ))
+                style::RADIUS,
+            )
             .on_press(Message::SetLight(light))
         };
         column![

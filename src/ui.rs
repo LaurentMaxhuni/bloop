@@ -10,6 +10,7 @@ mod media;
 mod onboarding;
 mod rich;
 mod slides;
+mod switch;
 mod talk;
 mod wake;
 
@@ -2749,10 +2750,29 @@ impl Island {
         self.scroll()
     }
 
-    fn button<'a>(&self, label: &'a str, variant: Variant) -> button::Button<'a, Message> {
-        button(text(label).size(13).font(MEDIUM))
-            .padding([7, 12])
-            .style(style::btn(self.tokens(), variant))
+    fn button<'a>(&self, label: &'a str, variant: Variant) -> glow::Pressable<'a, Message> {
+        self.pressable(
+            button(text(label).size(13).font(MEDIUM)).padding([7, 12]),
+            variant,
+            style::RADIUS,
+        )
+    }
+
+    /// `button` in the resting look of `variant`, with the animated hover and press of its
+    /// tint (see [`glow`]).
+    fn pressable<'a>(
+        &self,
+        button: button::Button<'a, Message>,
+        variant: Variant,
+        radius: f32,
+    ) -> glow::Pressable<'a, Message> {
+        let t = self.tokens();
+        glow::Pressable::new(
+            button.style(style::btn_calm(t, variant, radius)),
+            radius,
+            glow::Tint::for_variant(t, variant),
+            !self.reduce_motion(),
+        )
     }
 
     /// A ghost button showing `icon` with a tooltip, or `word` until the icon font loads.
@@ -2776,7 +2796,6 @@ impl Island {
         variant: Variant,
         message: Option<Message>,
     ) -> Element<'a, Message> {
-        let t = self.tokens();
         let (label, padding): (Element<'a, Message>, [u16; 2]) = if self.icons_ready {
             (
                 text(icon.codepoint().to_string())
@@ -2794,11 +2813,15 @@ impl Island {
         } else {
             999.0
         };
-        let button = button(label)
-            .padding(padding)
-            .style(style::btn_calm(t, variant, radius))
+        let button = self
+            .pressable(button(label).padding(padding), variant, radius)
             .on_press_maybe(message);
-        self.tip(self.glow(button, radius), tip)
+        self.tip(button, tip)
+    }
+
+    /// An on/off switch whose knob slides (see [`switch`]).
+    fn switch<'a>(&self, on: bool) -> switch::Switch<'a, Message> {
+        switch::switch(on, !self.reduce_motion())
     }
 
     /// `content` with an animated hover highlight and press dip (see [`glow`]).
@@ -2807,7 +2830,12 @@ impl Island {
         content: impl Into<Element<'a, Message>>,
         radius: f32,
     ) -> Element<'a, Message> {
-        glow::glow(content, radius, self.light(), !self.reduce_motion())
+        glow::glow(
+            content,
+            radius,
+            glow::Tint::over(self.light()),
+            !self.reduce_motion(),
+        )
     }
 
     /// `content` with `tip` shown below it after a moment's hover.
@@ -2934,9 +2962,8 @@ impl Island {
     fn panel_content(&self) -> Element<'_, Message> {
         let t = self.tokens();
         let status = self.presence.message().unwrap_or(self.status_line());
-        let poke = button(self.mascot(36.0))
-            .padding(0)
-            .style(style::btn(t, Variant::Bare))
+        let poke = self
+            .pressable(button(self.mascot(36.0)).padding(0), Variant::Bare, 0.0)
             .on_press(Message::PokeMascot);
         let header = row![
             poke,

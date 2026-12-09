@@ -392,6 +392,8 @@ impl Island {
         // Always the dark notch look: it floats over any app, light or dark.
         let t = Tokens::with_accent(false, self.config.accent);
         let still = self.reduce_motion();
+        // Its buttons glow light, like the rest of the dark bubble.
+        let (tint, animate) = (super::glow::Tint::over(false), !still);
         let (mood, since) = self.talk_mood();
         let blink = self.blink_until.is_some_and(|until| self.now < until);
         let face = canvas(Mascot {
@@ -433,10 +435,15 @@ impl Island {
                 row![
                     muted("Asking…".into()),
                     Space::new().width(Length::Fill),
-                    button(text("Cancel").size(12))
-                        .padding([3, 10])
-                        .style(move |_: &Theme, status| chip(t, status))
-                        .on_press(Message::Talk(Action::Close)),
+                    super::glow::glow(
+                        button(text("Cancel").size(12))
+                            .padding([3, 10])
+                            .style(move |_: &Theme, status| chip(t, status))
+                            .on_press(Message::Talk(Action::Close)),
+                        CHIP_RADIUS,
+                        tint,
+                        animate,
+                    ),
                 ]
                 .align_y(Alignment::Center),
             ]
@@ -465,10 +472,15 @@ impl Island {
             Phase::Said(_, words) if words.is_empty() => dots().into(),
             Phase::Said(_, words) => said(words.clone()),
         };
-        let close = button(text("×").size(14).color(t.muted_foreground))
-            .padding([0, 4])
-            .style(|_: &Theme, _| button::Style::default())
-            .on_press(Message::Talk(Action::Close));
+        let close = super::glow::glow(
+            button(text("×").size(14).color(t.muted_foreground))
+                .padding([0, 4])
+                .style(|_: &Theme, _| button::Style::default())
+                .on_press(Message::Talk(Action::Close)),
+            6.0,
+            tint,
+            animate,
+        );
         // The window region (see `outlines`) cuts away everything but the badge and the
         // bubble, so the desktop shows around them.
         let bubble = mouse_area(
@@ -515,17 +527,15 @@ impl Island {
     }
 }
 
-fn chip(t: Tokens, status: button::Status) -> button::Style {
-    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+const CHIP_RADIUS: f32 = 10.0;
+
+/// The Cancel chip at rest; its glow does the hover.
+fn chip(t: Tokens, _status: button::Status) -> button::Style {
     button::Style {
-        background: Some(Background::Color(if hovered {
-            t.border
-        } else {
-            t.background
-        })),
+        background: Some(Background::Color(t.background)),
         text_color: t.foreground,
         border: Border {
-            radius: 10.0.into(),
+            radius: CHIP_RADIUS.into(),
             ..Border::default()
         },
         ..Default::default()

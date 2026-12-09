@@ -21,9 +21,7 @@ use bloop::{
 use iced::{
     Alignment, Border, Element, Length, Task,
     keyboard::{Key, Modifiers, key},
-    widget::{
-        Space, button, column, container, pick_list, row, scrollable, text, text_editor, toggler,
-    },
+    widget::{Space, button, column, container, pick_list, row, scrollable, text, text_editor},
 };
 
 /// Sidebar width and the page content's maximum width, in logical pixels.
@@ -298,7 +296,6 @@ impl Island {
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
-        let t = self.tokens();
         let items = AppPage::ALL
             .iter()
             .fold(column![].spacing(4), |items, &page| {
@@ -311,21 +308,21 @@ impl Island {
                     Space::new().width(16).into()
                 };
                 items.push(
-                    button(
-                        row![glyph, text(page.title()).size(14)]
-                            .spacing(10)
-                            .align_y(Alignment::Center),
-                    )
-                    .padding([8, 12])
-                    .width(Length::Fill)
-                    .style(style::btn(
-                        t,
+                    self.pressable(
+                        button(
+                            row![glyph, text(page.title()).size(14)]
+                                .spacing(10)
+                                .align_y(Alignment::Center),
+                        )
+                        .padding([8, 12])
+                        .width(Length::Fill),
                         if page == self.page {
                             Variant::Secondary
                         } else {
                             Variant::Ghost
                         },
-                    ))
+                        style::RADIUS,
+                    )
                     .on_press(Message::ShowPage(page)),
                 )
             });
@@ -468,23 +465,22 @@ impl Island {
         label: impl Fn(T) -> String,
         on: impl Fn(T) -> Message,
     ) -> Element<'_, Message> {
-        let t = self.tokens();
         options
             .iter()
             .fold(row![].spacing(6), |row, &option| {
                 row.push(
-                    button(text(label(option)).size(13).center().width(Length::Fill))
-                        .padding([7, 10])
-                        .width(Length::Fill)
-                        .style(style::btn(
-                            t,
-                            if option == selected {
-                                Variant::Secondary
-                            } else {
-                                Variant::Outline
-                            },
-                        ))
-                        .on_press(on(option)),
+                    self.pressable(
+                        button(text(label(option)).size(13).center().width(Length::Fill))
+                            .padding([7, 10])
+                            .width(Length::Fill),
+                        if option == selected {
+                            Variant::Secondary
+                        } else {
+                            Variant::Outline
+                        },
+                        style::RADIUS,
+                    )
+                    .on_press(on(option)),
                 )
             })
             .into()
@@ -525,11 +521,12 @@ impl Island {
 
     fn look_section(&self) -> Element<'_, Message> {
         let t = self.tokens();
-        let swatches =
-            Accent::ALL.iter().fold(row![].spacing(8), |row, &accent| {
-                let colour = style::Tokens::with_accent(self.light(), accent).primary;
-                let selected = accent == self.config.accent;
-                row.push(
+        let swatches = Accent::ALL.iter().fold(row![].spacing(8), |row, &accent| {
+            let colour = style::Tokens::with_accent(self.light(), accent).primary;
+            let selected = accent == self.config.accent;
+            // A highlight behind the swatch and its name, and a dip on a press.
+            row.push(
+                self.glow(
                     button(
                         column![
                             // A ring with a gap around the chosen swatch, visible on any colour.
@@ -565,8 +562,10 @@ impl Island {
                     .padding(4)
                     .style(style::btn(t, Variant::Bare))
                     .on_press(Message::SetAccent(accent)),
-                )
-            });
+                    style::RADIUS,
+                ),
+            )
+        });
         column![
             field(
                 "Theme",
@@ -656,9 +655,12 @@ impl Island {
         let look = self.config.look;
         let mood = self.mood();
         let blink = self.blink_until.is_some_and(|until| self.now < until);
-        let preview = button(self.draw_mascot(mood, self.reaction_age(mood), blink, 96.0))
-            .padding(0)
-            .style(style::btn(t, Variant::Bare))
+        let preview = self
+            .pressable(
+                button(self.draw_mascot(mood, self.reaction_age(mood), blink, 96.0)).padding(0),
+                Variant::Bare,
+                0.0,
+            )
             .on_press(Message::PokeMascot);
         let controls = column![
             field(
@@ -711,7 +713,7 @@ impl Island {
         .align_x(Alignment::Center);
         column![
             row![side, controls].spacing(24),
-            toggler(self.config.mascot)
+            self.switch(self.config.mascot)
                 .label("Show Bloop in the notch")
                 .text_size(14)
                 .on_toggle(Message::SetMascot),
@@ -1375,7 +1377,7 @@ impl Island {
                         .size(12)
                         .color(t.muted_foreground),
                     actions,
-                    toggler(self.config.auto_update)
+                    self.switch(self.config.auto_update)
                         .label("Check for updates automatically")
                         .text_size(14)
                         .on_toggle(Message::SetAutoUpdate),

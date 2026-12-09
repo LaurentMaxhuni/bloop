@@ -416,11 +416,13 @@ impl Island {
             );
         }
         let weather: Element<'_, Message> = if !self.config.weather {
-            button(text("Show the weather").size(12).color(t.muted_foreground))
-                .padding([4, 8])
-                .style(style::btn(t, Variant::Ghost))
-                .on_press(Message::Slides(Action::SetWeather(true)))
-                .into()
+            self.pressable(
+                button(text("Show the weather").size(12).color(t.muted_foreground)).padding([4, 8]),
+                Variant::Ghost,
+                style::RADIUS,
+            )
+            .on_press(Message::Slides(Action::SetWeather(true)))
+            .into()
         } else if let Some((reading, _)) = self.slides.weather {
             let (label, symbol) = weather::describe(reading.code, reading.day);
             let city = self
@@ -448,10 +450,12 @@ impl Island {
                 text(super::fit_line(&self.slides.weather_error, 28).into_owned())
                     .size(12)
                     .color(t.muted_foreground),
-                button(text("Try again").size(12))
-                    .padding([3, 8])
-                    .style(style::btn(t, Variant::Ghost))
-                    .on_press(Message::Slides(Action::RefreshLocation)),
+                self.pressable(
+                    button(text("Try again").size(12)).padding([3, 8]),
+                    Variant::Ghost,
+                    style::RADIUS,
+                )
+                .on_press(Message::Slides(Action::RefreshLocation)),
             ]
             .align_x(Alignment::End)
             .into()
@@ -587,7 +591,7 @@ impl Island {
     pub(super) fn weather_settings(&self) -> Element<'_, Message> {
         let t = self.tokens();
         let mut section = column![
-            iced::widget::toggler(self.config.weather)
+            self.switch(self.config.weather)
                 .label("Weather on the notch")
                 .on_toggle(|on| Message::Slides(Action::SetWeather(on))),
             text(
@@ -613,7 +617,7 @@ impl Island {
                     });
             section = section
                 .push(
-                    iced::widget::toggler(self.config.weather_fahrenheit)
+                    self.switch(self.config.weather_fahrenheit)
                         .label("Fahrenheit")
                         .on_toggle(|on| Message::Slides(Action::SetFahrenheit(on))),
                 )
@@ -621,13 +625,15 @@ impl Island {
                     row![
                         text(format!("Location: {place}")).size(13),
                         Space::new().width(Length::Fill),
-                        button(text("Refresh location").size(12))
-                            .padding([4, 10])
-                            .style(style::btn(t, Variant::Outline))
-                            .on_press_maybe(
-                                (!self.slides.weather_busy)
-                                    .then_some(Message::Slides(Action::RefreshLocation))
-                            ),
+                        self.pressable(
+                            button(text("Refresh location").size(12)).padding([4, 10]),
+                            Variant::Outline,
+                            style::RADIUS,
+                        )
+                        .on_press_maybe(
+                            (!self.slides.weather_busy)
+                                .then_some(Message::Slides(Action::RefreshLocation))
+                        ),
                     ]
                     .align_y(Alignment::Center),
                 );
