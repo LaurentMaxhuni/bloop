@@ -1287,3 +1287,16 @@ Not checked:
   heard "Hey Blake" as "Hey Bloop".
 - Live microphone speech, real room noise, mixed DPI and frame pacing on other
   displays were outside these fixture checks.
+
+## Island feel (2026-12-09)
+
+- Captured Now, Music and Controls with `BLOOP_DEBUG_SLIDE=<n> BLOOP_DEBUG_PIN=1`, before
+  and after, against a copy of the user's data. `BLOOP_DEBUG_PIN` is new: a background
+  launch can't take the foreground, so the debug-opened notch used to close at once.
+- Burst-captured the open on screen: the width went 121 → 445 px peak → 432 px settled,
+  in about 0.4 s, with the content rising in during the last third.
+- Tests cover the bounded overshoot, closing without overshoot, the overshoot staying
+  inside the canvas, uneven frame spacing with both damping modes, and the tab pill and
+  slide shift settling and snapping under reduce motion.
+- Not checked: the hover pill's bounce on screen (that needs a real pointer), the slide
+  change on screen, Windows 10 font fallback, and other DPI scales.

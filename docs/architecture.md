@@ -675,3 +675,22 @@ The fix:
 - The overlay lost its dark card: a round badge for Bloop and a separate speech bubble. The
   window region is the union of the two (`platform::shape_many`, since `shape` takes a
   single polygon).
+
+### Island feel: bounce, borderless tiles, sliding tabs (2026-12-09)
+
+The user said the notch still did not feel like macOS and had no micro-animations.
+- **Bounce on open.** `Spring` takes a damping ratio and uses the closed-form underdamped
+  solution, so frame spacing still does not change the trajectory. Growing uses
+  `Feel::bounce()` (0.72–0.8, a 1–5 % overshoot). Shrinking stays critically damped,
+  so the notch never springs back out of the bezel. The window is `OVERSHOOT_ROOM`
+  (24 px) wider and taller than the widest panel, and `size()` is clamped to the
+  canvas, so the overshoot is never clipped flat.
+- **Island shapes.** The open corner radius grows to about 36 px. The dark fill is pure
+  black. The tiles inside are borderless rounded surfaces instead of outlined shadcn
+  cards.
+- **Micro-animations.** The selected tab is a pill that springs between tabs, and the
+  labels brighten as it arrives. A new slide slides 28 px in from its side and fades in.
+  Both run on the same redraw-synced frames as the notch, only while they move, and
+  reduce motion snaps them.
+- **Type.** The notch uses Segoe UI Variable Text, the closest system face to SF. It
+  ships with Windows 11. Windows 10 and Linux fall back to the default sans.

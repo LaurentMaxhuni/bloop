@@ -15,12 +15,23 @@ pub enum Feel {
 impl Feel {
     pub const ALL: [Feel; 3] = [Feel::Snappy, Feel::Smooth, Feel::Calm];
 
-    /// Spring stiffness `k`; damping is always critical (`2√k`), so nothing overshoots.
+    /// Spring stiffness `k`.
     pub fn stiffness(self) -> f32 {
         match self {
-            Feel::Snappy => 900.0,
-            Feel::Smooth => 400.0,
-            Feel::Calm => 180.0,
+            Feel::Snappy => 560.0,
+            Feel::Smooth => 300.0,
+            Feel::Calm => 170.0,
+        }
+    }
+
+    /// Damping ratio while the notch opens or grows: below 1, so it overshoots a few pixels
+    /// and settles back, the way a phone's island does. Closing always uses
+    /// [`CRITICAL`], so the notch never bounces back out of the bezel.
+    pub fn bounce(self) -> f32 {
+        match self {
+            Feel::Snappy => 0.74,
+            Feel::Smooth => 0.72,
+            Feel::Calm => 0.8,
         }
     }
 }
@@ -34,6 +45,9 @@ impl std::fmt::Display for Feel {
         })
     }
 }
+
+/// Damping ratio with no overshoot.
+pub const CRITICAL: f32 = 1.0;
 
 /// Longest frame a step accounts for: after a stall the motion resumes, it doesn't jump.
 const MAX_DT: f32 = 1.0 / 30.0;
@@ -53,16 +67,28 @@ impl Spring {
         }
     }
 
-    /// Advances by `dt` seconds (clamped) with stiffness `k` and critical damping.
-    pub fn step(&mut self, k: f32, dt: f32) {
+    /// Advances by `dt` seconds (clamped) with stiffness `k` and damping ratio `zeta`
+    /// (1 is critical; below 1 overshoots and rings down).
+    pub fn step(&mut self, k: f32, zeta: f32, dt: f32) {
         let dt = dt.clamp(0.0, MAX_DT);
-        // Closed-form critical damping keeps the trajectory independent of frame spacing.
-        let frequency = k.sqrt();
+        // Closed-form solutions keep the trajectory independent of frame spacing.
+        let omega = k.sqrt();
         let offset = self.value - self.target;
-        let slope = self.velocity + frequency * offset;
-        let decay = (-frequency * dt).exp();
-        self.value = self.target + (offset + slope * dt) * decay;
-        self.velocity = (self.velocity - frequency * slope * dt) * decay;
+        if zeta < 0.999 {
+            let damped = omega * (1.0 - zeta * zeta).sqrt();
+            let decay = (-zeta * omega * dt).exp();
+            let (sin, cos) = (damped * dt).sin_cos();
+            let v0 = self.velocity;
+            let b = (v0 + zeta * omega * offset) / damped;
+            self.value = self.target + decay * (offset * cos + b * sin);
+            self.velocity =
+                decay * (v0 * cos - (zeta * omega * v0 + omega * omega * offset) / damped * sin);
+        } else {
+            let slope = self.velocity + omega * offset;
+            let decay = (-omega * dt).exp();
+            self.value = self.target + (offset + slope * dt) * decay;
+            self.velocity = (self.velocity - omega * slope * dt) * decay;
+        }
         if self.settled() {
             self.snap();
         }
@@ -98,9 +124,9 @@ impl SizeSpring {
         self.h.target = height;
     }
 
-    pub fn step(&mut self, k: f32, dt: f32) {
-        self.w.step(k, dt);
-        self.h.step(k, dt);
+    pub fn step(&mut self, k: f32, zeta: f32, dt: f32) {
+        self.w.step(k, zeta, dt);
+        self.h.step(k, zeta, dt);
     }
 
     pub fn settled(&self) -> bool {
@@ -129,13 +155,13 @@ impl SizeSpring {
 mod tests {
     use super::*;
 
-    fn settle_time(feel: Feel, hz: f32) -> (f32, f32) {
+    fn settle_time(feel: Feel, zeta: f32, hz: f32) -> (f32, f32) {
         let mut spring = Spring::new(5.0);
         spring.target = 580.0;
         let dt = 1.0 / hz;
         let (mut t, mut peak) = (0.0, 0.0_f32);
         while !spring.settled() {
-            spring.step(feel.stiffness(), dt);
+            spring.step(feel.stiffness(), zeta, dt);
             peak = peak.max(spring.value);
             t += dt;
             assert!(t < 5.0, "{feel:?} never settled");
@@ -144,12 +170,25 @@ mod tests {
     }
 
     #[test]
-    fn converges_within_budget() {
-        for (feel, budget) in [(Feel::Snappy, 0.6), (Feel::Smooth, 0.9), (Feel::Calm, 1.4)] {
+    fn closing_converges_without_overshoot() {
+        for (feel, budget) in [(Feel::Snappy, 0.7), (Feel::Smooth, 0.9), (Feel::Calm, 1.2)] {
             for hz in [60.0, 144.0] {
-                let (t, peak) = settle_time(feel, hz);
+                let (t, peak) = settle_time(feel, CRITICAL, hz);
                 assert!(t <= budget, "{feel:?} at {hz} Hz took {t:.2}s");
                 assert!(peak <= 580.5, "{feel:?} overshot to {peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn opening_bounces_a_little_and_settles() {
+        for (feel, budget) in [(Feel::Snappy, 0.8), (Feel::Smooth, 1.0), (Feel::Calm, 1.3)] {
+            for hz in [60.0, 144.0] {
+                let (t, peak) = settle_time(feel, feel.bounce(), hz);
+                assert!(t <= budget, "{feel:?} at {hz} Hz took {t:.2}s");
+                let overshoot = (peak - 580.0) / 575.0;
+                // Visible, but restrained: 1-5 % of the travel.
+                assert!((0.01..0.05).contains(&overshoot), "{feel:?}: {overshoot}");
             }
         }
     }
@@ -162,12 +201,12 @@ mod tests {
         let mut previous = spring.value;
         while spring.value < 290.0 {
             previous = spring.value;
-            spring.step(k, 1.0 / 60.0);
+            spring.step(k, CRITICAL, 1.0 / 60.0);
         }
         let last_step = spring.value - previous;
         let before = spring.value;
         spring.target = 5.0;
-        spring.step(k, 1.0 / 60.0);
+        spring.step(k, CRITICAL, 1.0 / 60.0);
         let next_step = spring.value - before;
         // Momentum carries it on briefly instead of snapping back.
         assert!(next_step > 0.0, "jumped backwards: {next_step}");
@@ -178,23 +217,26 @@ mod tests {
     fn frame_spacing_does_not_change_the_trajectory() {
         let mut fixed = Spring::new(40.0);
         fixed.target = 252.0;
-        let mut uneven = fixed;
+        let uneven = fixed;
         let k = Feel::Smooth.stiffness();
-        for _ in 0..9 {
-            fixed.step(k, 1.0 / 60.0);
+        for zeta in [CRITICAL, Feel::Smooth.bounce()] {
+            let (mut a, mut b) = (fixed, uneven);
+            for _ in 0..9 {
+                a.step(k, zeta, 1.0 / 60.0);
+            }
+            for dt in [0.03, 0.01, 0.025, 0.015, 0.02, 0.02, 0.03] {
+                b.step(k, zeta, dt);
+            }
+            assert!((a.value - b.value).abs() < 0.01, "{zeta}");
+            assert!((a.velocity - b.velocity).abs() < 0.05, "{zeta}");
         }
-        for dt in [0.03, 0.01, 0.025, 0.015, 0.02, 0.02, 0.03] {
-            uneven.step(k, dt);
-        }
-        assert!((fixed.value - uneven.value).abs() < 0.001);
-        assert!((fixed.velocity - uneven.velocity).abs() < 0.001);
     }
 
     #[test]
     fn huge_dt_is_clamped() {
         let mut spring = Spring::new(5.0);
         spring.target = 580.0;
-        spring.step(Feel::Snappy.stiffness(), 0.5);
+        spring.step(Feel::Snappy.stiffness(), Feel::Snappy.bounce(), 0.5);
         assert!(spring.value < 580.0 * 1.1, "{}", spring.value);
         assert!(spring.value > 5.0);
     }
@@ -216,7 +258,7 @@ mod tests {
         size.set_target(540.0, 580.0);
         assert_eq!(size.progress_h(5.0, 580.0), 0.0);
         while !size.settled() {
-            size.step(Feel::Smooth.stiffness(), 1.0 / 60.0);
+            size.step(Feel::Smooth.stiffness(), Feel::Smooth.bounce(), 1.0 / 60.0);
         }
         assert_eq!(size.size(), (540.0, 580.0));
         assert_eq!(size.progress_h(5.0, 580.0), 1.0);

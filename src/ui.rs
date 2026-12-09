@@ -31,7 +31,7 @@ use bloop::{
     diagnose,
     launch::{Launch, Startup, startup},
     model::{self, Chat, MAX_PROMPT, MAX_TURNS, Turn},
-    motion::{Feel, SizeSpring},
+    motion::{self, Feel, SizeSpring},
     onboarding::{self as setup, Choice, Detection, Onboarding},
     provider::{self, ChatGptModel, StreamEvent},
     secrets::{self, KeySource},
@@ -375,6 +375,8 @@ pub struct Island {
     test_id: u64,
     /// Drawn notch size; the OS window stays at `canvas_size` and never animates.
     spring: SizeSpring,
+    /// The spring is heading somewhere bigger, so it may overshoot a little.
+    growing: bool,
     /// Previous frame time while the spring moves.
     last_frame: Option<Instant>,
     /// Size and offset the click-through region was last cut for, in whole pixels.
@@ -515,6 +517,7 @@ impl Island {
             testing: None,
             test_id: 0,
             spring: SizeSpring::new(SLIVER.width, SLIVER.height),
+            growing: false,
             last_frame: None,
             region: None,
             region_cuts: 0,
@@ -853,8 +856,8 @@ impl Island {
                     .map(|_| Message::Slides(slides::Action::Clock)),
             );
         }
-        if self.animating() {
-            // Redraw-synced frames, only while the notch is moving.
+        if self.moving() {
+            // Redraw-synced frames, only while the notch or its tabs move.
             events.push(window::frames().map(Message::Frame));
         }
         // The voice overlay animates Bloop whatever the notch is doing.
@@ -914,7 +917,7 @@ impl Island {
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
                 {
-                    self.slides.slide = slide.min(slides::SLIDES - 1);
+                    self.slides.go_to(slide, false);
                     let open = self.present(Event::Shortcut);
                     let panel = self.set_panel(slides::Panel::Slides);
                     return Task::batch([place, open, panel]);
@@ -1067,7 +1070,15 @@ impl Island {
             Message::Cursor(_, true) => return self.present(Event::CursorEntered),
             Message::Cursor(_, false) => return self.present(Event::CursorLeft),
             Message::Focus(_, true) => {}
-            Message::Focus(_, false) => return self.present(Event::FocusLost),
+            Message::Focus(_, false) => {
+                // Debug builds: `BLOOP_DEBUG_PIN=1` keeps a debug-opened notch open, since a
+                // background launch can't take the foreground and would close at once.
+                #[cfg(debug_assertions)]
+                if std::env::var_os("BLOOP_DEBUG_PIN").is_some() {
+                    return Task::none();
+                }
+                return self.present(Event::FocusLost);
+            }
             Message::OpenWindow => {
                 let day = self.refresh_companion_day();
                 return Task::batch([self.open_app_window(), day]);
@@ -1148,7 +1159,7 @@ impl Island {
                 return self.update_region();
             }
             Message::Frame(now) => {
-                if !self.animating() {
+                if !self.moving() {
                     self.last_frame = None;
                     return Task::none();
                 }
@@ -1157,9 +1168,25 @@ impl Island {
                 });
                 self.last_frame = Some(now);
                 if self.reduce_motion() {
+                    self.slides.snap();
+                } else {
+                    self.slides.step(dt);
+                }
+                if !self.animating() {
+                    if !self.slides.moving() {
+                        self.last_frame = None;
+                    }
+                    return Task::none();
+                }
+                if self.reduce_motion() {
                     self.spring.snap();
                 } else {
-                    self.spring.step(self.config.motion.stiffness(), dt);
+                    let zeta = if self.growing {
+                        self.config.motion.bounce()
+                    } else {
+                        motion::CRITICAL
+                    };
+                    self.spring.step(self.config.motion.stiffness(), zeta, dt);
                 }
                 if std::env::var_os("BLOOP_FRAME_LOG").is_some() {
                     self.frame_log.push(dt);
@@ -2370,7 +2397,9 @@ impl Island {
     /// Drawn notch size right now.
     pub fn size(&self) -> Size {
         let (w, h) = self.spring.size();
-        Size::new(w, h)
+        // An overshoot never reaches past the window.
+        let canvas = self.canvas_size();
+        Size::new(w.min(canvas.width), h.min(canvas.height))
     }
 
     /// Notch size for each presence shape, from the notch width setting.
@@ -2397,7 +2426,7 @@ impl Island {
     pub fn canvas_size(&self) -> Size {
         // Always the widest panel: width changes then never resize the window, so the notch
         // stays inside it while it animates to the new width.
-        let (w, h) = NotchWidth::L.panel();
+        let (w, h) = full_canvas();
         Size::new(w, canvas_height(h, self.work_height))
     }
 
@@ -2427,6 +2456,11 @@ impl Island {
 
     pub fn animating(&self) -> bool {
         !self.spring.settled()
+    }
+
+    /// Something drawn needs redraw-synced frames: the notch itself or the slides' tabs.
+    fn moving(&self) -> bool {
+        self.animating() || self.slides.moving()
     }
 
     fn reduce_motion(&self) -> bool {
@@ -2593,6 +2627,8 @@ impl Island {
             self.last_frame = Some(now);
         }
         let target = self.size_for(shape);
+        let (w, h) = self.spring.size();
+        self.growing = target.width * target.height > w * h;
         self.spring.set_target(target.width, target.height);
         if self.reduce_motion() {
             self.spring.snap();
@@ -2607,7 +2643,7 @@ impl Island {
         // The full-height canvas: the platform cuts it to the work area of whichever monitor
         // the notch lands on and reports that height back, so the window and `canvas_size`
         // agree after a move between monitors of different height or scale.
-        let (w, h) = NotchWidth::L.panel();
+        let (w, h) = full_canvas();
         let canvas = Size::new(w, h);
         let position = self.config.notch_position;
         self.region = None;
@@ -2677,9 +2713,10 @@ impl Island {
         }
     }
 
+    /// Grows from the pill's round ends to the island's generous open corners.
     fn corner_radius(&self) -> f32 {
         let height = self.size().height;
-        (15.0 + (height - 40.0).clamp(0.0, 80.0) * 0.1).min(height / 2.0)
+        (15.0 + (height - 40.0).clamp(0.0, 120.0) * 0.18).min(height / 2.0)
     }
 
     /// Shoulders shrink with the notch so the 5 px sliver keeps its silhouette.
@@ -2810,6 +2847,15 @@ impl Island {
         self.notch_view()
     }
 
+    /// The notch's own fill: black like the bezel in dark mode.
+    fn notch_fill(&self) -> iced::Color {
+        if self.light() {
+            self.tokens().background
+        } else {
+            iced::Color::from_rgb8(0, 0, 0)
+        }
+    }
+
     fn notch_view(&self) -> Element<'_, Message> {
         let t = self.tokens();
         let shape = self.presence.shape();
@@ -2824,11 +2870,7 @@ impl Island {
         // The expanded layout stays fixed and fades in as both axes make room for it.
         // Compact controls can reappear while the larger shell is still folding away.
         let shown = notch_reveal(shape, rect.size(), target);
-        let background = if self.light() {
-            t.background
-        } else {
-            iced::Color::from_rgb8(3, 3, 3)
-        };
+        let background = self.notch_fill();
         let notch = |fill: iced::Color, outline: Option<iced::Color>| {
             canvas(Notch {
                 fill,
@@ -2844,7 +2886,7 @@ impl Island {
             .width(target_rect.width)
             .height(target_rect.height)
             .padding(Padding {
-                top: 7.0 * (1.0 - shown),
+                top: 12.0 * (1.0 - shown),
                 ..Padding::ZERO
             });
         // Layers over the whole fixed canvas: the notch fill, the content at its final size,
@@ -3634,6 +3676,15 @@ fn panel_height(full: f32, work: Option<f32>) -> f32 {
 
 /// The window's height: the full panel, or the work area when that's shorter. Never less
 /// than the panel, since the panel is capped by the same work area.
+/// Room around the widest, tallest panel for the opening bounce to overshoot into.
+const OVERSHOOT_ROOM: f32 = 24.0;
+
+/// The window before the work area cuts it: the widest panel plus the bounce's room.
+fn full_canvas() -> (f32, f32) {
+    let (w, h) = NotchWidth::L.panel();
+    (w + OVERSHOOT_ROOM, h + OVERSHOOT_ROOM)
+}
+
 fn canvas_height(full: f32, work: Option<f32>) -> f32 {
     work.map_or(full, |work| work.min(full).max(0.0))
 }
@@ -4233,7 +4284,11 @@ mod tests {
         let mut app = ready();
         for width in NotchWidth::ALL {
             app.config.notch_width = width;
-            assert_eq!(app.canvas_size(), Size::new(600.0, 580.0), "{width:?}");
+            assert_eq!(
+                app.canvas_size(),
+                Size::new(600.0 + OVERSHOOT_ROOM, 580.0 + OVERSHOOT_ROOM),
+                "{width:?}"
+            );
         }
     }
 
@@ -4303,6 +4358,59 @@ mod tests {
     }
 
     #[test]
+    fn opening_overshoots_inside_the_canvas_and_settles_exactly() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app.config.notch_width = NotchWidth::L;
+        let _ = app.present(Event::Shortcut);
+        let target = app.size_for(Shape::Expanded);
+        let (mut at, mut peak) = (Instant::now(), 0.0_f32);
+        for _ in 0..120 {
+            let _ = app.update(Message::Frame(at));
+            at += Duration::from_micros(16_667);
+            let size = app.size();
+            assert!(size.width <= app.canvas_size().width);
+            assert!(size.height <= app.canvas_size().height);
+            peak = peak.max(app.spring.h.value);
+        }
+        assert!(peak > target.height + 1.0, "no bounce: {peak}");
+        assert_eq!(app.size(), target);
+        // Closing never bounces back out.
+        let _ = app.present(Event::Shortcut);
+        let closed = app.size_for(app.presence.shape());
+        for _ in 0..120 {
+            let _ = app.update(Message::Frame(at));
+            at += Duration::from_micros(16_667);
+            assert!(app.spring.h.value >= closed.height - 0.01);
+        }
+    }
+
+    #[test]
+    fn switching_slides_slides_the_tab_and_stops() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        let _ = app.present(Event::Shortcut);
+        let _ = app.update(Message::Slides(slides::Action::OpenSlides));
+        let at = run_frames(&mut app, Instant::now(), 120);
+        assert!(!app.moving());
+        let _ = app.update(Message::Slides(slides::Action::Show(2)));
+        assert!(app.moving(), "the tab pill and slide animate");
+        assert!(
+            app.slides.shift.value > 0.0,
+            "a later slide comes in from the right"
+        );
+        run_frames(&mut app, at, 60);
+        assert!(!app.moving());
+        assert_eq!(app.slides.tab.value, 200.0);
+        assert_eq!(app.slides.shift.value, 0.0);
+        // Reduce motion jumps.
+        app.config.reduce_motion = ReduceMotion::On;
+        let _ = app.update(Message::Slides(slides::Action::Show(0)));
+        assert!(!app.moving());
+        assert_eq!(app.slides.tab.value, 0.0);
+    }
+
+    #[test]
     fn reduce_motion_snaps() {
         let mut app = ready();
         app.config.reduce_motion = ReduceMotion::On;
@@ -4334,7 +4442,10 @@ mod tests {
         app.config.notch_position = NotchPosition::Right;
         assert_eq!(app.notch_rect().x, canvas.width - width);
         assert_eq!(app.notch_rect().y, 0.0);
-        assert_eq!(canvas, Size::new(600.0, 580.0));
+        assert_eq!(
+            canvas,
+            Size::new(600.0 + OVERSHOOT_ROOM, 580.0 + OVERSHOOT_ROOM)
+        );
     }
 
     #[test]
@@ -4457,7 +4568,7 @@ mod tests {
         // A taller monitor gives the full panel back.
         let _ = app.update(Message::WorkArea(now, Some(1400.0)));
         assert_eq!(app.size().height, 580.0);
-        assert_eq!(app.canvas_size().height, 580.0);
+        assert_eq!(app.canvas_size().height, 580.0 + OVERSHOOT_ROOM);
     }
 
     #[test]
@@ -6303,13 +6414,13 @@ mod tests {
         let _ = app.present(Event::Shortcut);
         assert_eq!(app.size().width, 540.0);
         let _ = app.update(Message::SetNotchWidth(NotchWidth::L));
-        assert_eq!(app.canvas_size().width, 600.0);
+        assert_eq!(app.canvas_size().width, 600.0 + OVERSHOOT_ROOM);
         assert_eq!(app.size().width, 600.0);
         let _ = app.update(Message::SetNotchPosition(NotchPosition::Right));
         assert_eq!(
-            app.notch_rect().x,
-            0.0,
-            "panel fills the canvas, so x is 0 at any position"
+            app.notch_rect().x + app.size().width,
+            app.canvas_size().width,
+            "the widest panel stays flush with the right edge, the bounce room on its left"
         );
     }
 

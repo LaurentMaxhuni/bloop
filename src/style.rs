@@ -7,11 +7,11 @@ use iced::{
 };
 
 pub const REGULAR: Font = Font {
-    family: Family::Name("Segoe UI"),
+    family: Family::Name("Segoe UI Variable Text"),
     ..Font::DEFAULT
 };
 pub const MEDIUM: Font = Font {
-    family: Family::Name("Segoe UI"),
+    family: Family::Name("Segoe UI Variable Text"),
     weight: Weight::Semibold,
     ..Font::DEFAULT
 };
@@ -84,7 +84,7 @@ impl Tokens {
     }
 }
 
-fn mix(a: Color, b: Color, t: f32) -> Color {
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
     Color::from_rgba(
         a.r + (b.r - a.r) * t,
         a.g + (b.g - a.g) * t,
@@ -283,6 +283,37 @@ pub fn scroll(t: Tokens) -> impl Fn(&Theme, scrollable::Status) -> scrollable::S
 /// The inset surface of the notch's tabs and cards.
 pub fn notch_surface(light: bool) -> Color {
     hex(if light { 0xf5f5f5 } else { 0x151517 })
+}
+
+/// A borderless rounded surface inside the notch, like the island's own tiles.
+pub fn tile(fill: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(fill.into()),
+        border: Border {
+            radius: radius.into(),
+            ..Border::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// `btn` with rounder corners, for the open notch's tiles.
+pub fn btn_round(
+    t: Tokens,
+    variant: Variant,
+    radius: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let base = btn(t, variant);
+    move |theme, status| {
+        let mut style = base(theme, status);
+        style.border.radius = radius.into();
+        style
+    }
+}
+
+/// The raised fill behind the selected tab: a step brighter than [`notch_surface`].
+pub fn notch_raised(light: bool) -> Color {
+    hex(if light { 0xffffff } else { 0x2a2a2d })
 }
 
 /// A shadcn card / alert surface.

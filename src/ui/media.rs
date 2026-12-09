@@ -173,9 +173,146 @@ impl Island {
         }
         Some(
             container(card)
-                .padding([10, 12])
+                .padding([12, 14])
                 .width(Length::Fill)
-                .style(style::card(t, style::notch_surface(self.light())))
+                .style(style::tile(
+                    style::notch_surface(self.light()),
+                    super::slides::TILE_RADIUS,
+                ))
+                .into(),
+        )
+    }
+
+    /// The Music slide: large artwork and track, centred transport, then the volume.
+    /// `None` when Windows reports neither a track nor speakers.
+    pub(super) fn music_card(&self) -> Option<Element<'_, Message>> {
+        let t = self.tokens();
+        let np = &self.now_playing;
+        if np.track.is_none() && np.volume.is_none() {
+            return None;
+        }
+        let mut card = column![].spacing(12);
+        if let Some(track) = &np.track {
+            let art = container(
+                canvas(Bars {
+                    heights: eq_heights(0.0, 4, false),
+                    color: t.primary_foreground,
+                })
+                .width(30)
+                .height(26),
+            )
+            .center(60)
+            .style(move |_: &Theme| container::Style {
+                background: Some(t.primary.into()),
+                border: iced::Border {
+                    radius: 16.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let control = |icon: Icon, word, enabled: bool, c, size: f32| {
+                let label: Element<'_, Message> = if self.icons_ready {
+                    text(icon.codepoint().to_string())
+                        .font(icons::FONT)
+                        .size(size)
+                        .into()
+                } else {
+                    text(word).size(12).into()
+                };
+                button(container(label).center(size + 18.0))
+                    .padding(0)
+                    .style(style::btn_round(t, Variant::Ghost, 999.0))
+                    .on_press_maybe(enabled.then_some(Message::Media(c)))
+            };
+            let (play_icon, play_word) = if track.playing {
+                (Icon::Pause, "Pause")
+            } else {
+                (Icon::Play, "Play")
+            };
+            card = card.push(
+                row![
+                    art,
+                    column![
+                        text(track.title.as_str())
+                            .size(15)
+                            .font(MEDIUM)
+                            .wrapping(text::Wrapping::None),
+                        text(track.artist.as_str())
+                            .size(12)
+                            .color(t.muted_foreground)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill)
+                    .clip(true),
+                    row![
+                        control(
+                            Icon::SkipBack,
+                            "Prev",
+                            track.can_previous,
+                            MediaControl::Previous,
+                            18.0
+                        ),
+                        control(
+                            play_icon,
+                            play_word,
+                            track.can_toggle,
+                            MediaControl::TogglePlay,
+                            26.0
+                        ),
+                        control(
+                            Icon::SkipForward,
+                            "Next",
+                            track.can_next,
+                            MediaControl::Next,
+                            18.0
+                        ),
+                    ]
+                    .spacing(2)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+            );
+        }
+        if let Some((level, muted)) = np.volume {
+            card = card.push(
+                row![
+                    self.small_button_maybe(
+                        if muted { Icon::VolumeX } else { Icon::Volume },
+                        if muted { "Unmute" } else { "Mute" },
+                        if muted { "Unmute" } else { "Mute" },
+                        Some(Message::Media(MediaControl::ToggleMute)),
+                    ),
+                    slider(0.0..=1.0, level, |v| {
+                        Message::Media(MediaControl::SetVolume(v))
+                    })
+                    .step(0.02_f32)
+                    .width(Length::Fill),
+                    text(if muted {
+                        "Muted".to_owned()
+                    } else {
+                        format!("{:.0}%", level * 100.0)
+                    })
+                    .size(11)
+                    .color(t.muted_foreground)
+                    .width(40)
+                    .align_x(iced::alignment::Horizontal::Right),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        Some(
+            container(card)
+                .padding(16)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_y(Length::Fill)
+                .style(style::tile(
+                    style::notch_surface(self.light()),
+                    super::slides::TILE_RADIUS,
+                ))
                 .into(),
         )
     }
