@@ -3,6 +3,7 @@ mod chats;
 mod companion;
 mod dashboard;
 mod dictation;
+mod glow;
 mod jobs;
 mod live;
 mod media;
@@ -921,6 +922,12 @@ impl Island {
                     let open = self.present(Event::Shortcut);
                     let panel = self.set_panel(slides::Panel::Slides);
                     return Task::batch([place, open, panel]);
+                }
+                // `BLOOP_DEBUG_SLIDE=chat` opens the chat panel instead.
+                #[cfg(debug_assertions)]
+                if std::env::var("BLOOP_DEBUG_SLIDE").is_ok_and(|v| v == "chat") {
+                    let open = self.present(Event::Shortcut);
+                    return Task::batch([place, open]);
                 }
                 // `BLOOP_DEBUG_TALK=listening|heard|thinking|reply|oops` shows the voice overlay.
                 #[cfg(debug_assertions)]
@@ -2781,11 +2788,26 @@ impl Island {
         } else {
             (text(word).size(13).font(MEDIUM).into(), [7, 12])
         };
+        // Filled actions (send, stop) are round; ghost ones keep the toolbar's corners.
+        let radius = if matches!(variant, Variant::Ghost) {
+            style::RADIUS
+        } else {
+            999.0
+        };
         let button = button(label)
             .padding(padding)
-            .style(style::btn(t, variant))
+            .style(style::btn_calm(t, variant, radius))
             .on_press_maybe(message);
-        self.tip(button, tip)
+        self.tip(self.glow(button, radius), tip)
+    }
+
+    /// `content` with an animated hover highlight and press dip (see [`glow`]).
+    fn glow<'a>(
+        &self,
+        content: impl Into<Element<'a, Message>>,
+        radius: f32,
+    ) -> Element<'a, Message> {
+        glow::glow(content, radius, self.light(), !self.reduce_motion())
     }
 
     /// `content` with `tip` shown below it after a moment's hover.
@@ -2946,16 +2968,11 @@ impl Island {
                 Message::Slides(slides::Action::OpenSlides),
             ))
             .push(self.icon_button(Icon::ChevronUp, "Hide", "Hide", Message::Toggle));
-        let separator = container(Space::new())
-            .width(Length::Fill)
-            .height(1)
-            .style(style::separator(t));
         let mut panel = column![header].spacing(14);
         if let Some(media) = self.media_row() {
             panel = panel.push(media);
         }
         panel
-            .push(separator)
             .push(self.chat_view())
             .padding(Padding {
                 top: 10.0,
@@ -3237,24 +3254,16 @@ impl Island {
                     .then_some(Message::Send),
             )
         };
-        let active = !self.input.is_empty();
+        // A filled capsule, like a message field on a phone: no outline, a round send.
         body = body.push(
             container(row![input, action].spacing(8).align_y(Alignment::Center))
                 .padding(Padding {
-                    top: 5.0,
-                    bottom: 5.0,
-                    left: 8.0,
-                    right: 5.0,
+                    top: 4.0,
+                    bottom: 4.0,
+                    left: 12.0,
+                    right: 4.0,
                 })
-                .style(move |_: &Theme| container::Style {
-                    background: Some(t.background.into()),
-                    border: iced::Border {
-                        color: if active { t.ring } else { t.border },
-                        width: 1.0,
-                        radius: 12.0.into(),
-                    },
-                    ..Default::default()
-                }),
+                .style(style::tile(style::notch_surface(self.light()), 999.0)),
         );
         let idle = self.request.is_none() && !self.loading;
         let mut footer = row![self.model_switcher(), self.context_selector()]
@@ -3302,14 +3311,14 @@ impl Island {
         if self.config.profiles.is_empty() {
             return self.tip(
                 container(
-                    text(self.badge_text())
-                        .size(13)
+                    text(fit_line(&self.badge_text(), 24).into_owned())
+                        .size(12)
                         .wrapping(text::Wrapping::None),
                 )
-                .width(156)
+                .max_width(180)
                 .clip(true)
-                .padding([4, 10])
-                .style(style::badge(t)),
+                .padding([5, 12])
+                .style(style::chip(t, self.light())),
                 "Current model",
             );
         }
@@ -3318,10 +3327,10 @@ impl Island {
         container(
             pick_list(options, selected, |option| Message::PickProfile(option.id))
                 .placeholder("Profile removed")
-                .text_size(13)
-                .padding([4, 10])
+                .text_size(12)
+                .padding([5, 12])
                 .width(156)
-                .style(style::select(t))
+                .style(style::chip_select(t, self.light()))
                 .menu_style(style::menu(t)),
         )
         .clip(true)
@@ -3336,9 +3345,9 @@ impl Island {
                 Some(self.config.context),
                 Message::SetContext,
             )
-            .text_size(13)
-            .padding([4, 10])
-            .style(style::select(t))
+            .text_size(12)
+            .padding([5, 12])
+            .style(style::chip_select(t, self.light()))
             .menu_style(style::menu(t)),
             "How much of this chat is sent",
         )
@@ -3455,9 +3464,9 @@ impl Island {
         };
         let button = button(label.color(t.muted_foreground))
             .padding(if self.icons_ready { [3, 6] } else { [2, 8] })
-            .style(style::btn(t, Variant::Ghost))
+            .style(style::btn_calm(t, Variant::Ghost, style::RADIUS))
             .on_press_maybe(message);
-        self.tip(button, tip)
+        self.tip(self.glow(button, style::RADIUS), tip)
     }
 
     /// Provider, endpoint and model fields, shared by Settings and setup.

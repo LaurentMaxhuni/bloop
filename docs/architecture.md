@@ -694,3 +694,17 @@ The user said the notch still did not feel like macOS and had no micro-animation
   reduce motion snaps them.
 - **Type.** The notch uses Segoe UI Variable Text, the closest system face to SF. It
   ships with Windows 11. Windows 10 and Linux fall back to the default sans.
+
+### Animated hover and press (2026-12-09)
+
+Iced swaps a button's style the instant the pointer arrives. `ui::glow` wraps a button
+in a small custom widget instead (this needs iced's `advanced` feature, which adds no
+dependency). On hover it fades in a soft highlight, at about 16/s. On a press the
+highlight deepens and the button shrinks 4 %, quickly on the way down and slower on the
+way back. Each glow keeps its state in the widget tree and asks for redraws only while
+it moves. Buttons inside a glow use `style::btn_calm`, which keeps the resting look, so
+the hover doesn't jump first. Reduce motion jumps straight to the end.
+
+The chat panel lost its divider. The prompt is a filled capsule with a round send
+button, the model and context chips are filled capsules (the model name ends in "…"
+rather than being cut mid-word), and the bubbles are rounder.

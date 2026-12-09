@@ -297,14 +297,19 @@ pub fn tile(fill: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// `btn` with rounder corners, for the open notch's tiles.
-pub fn btn_round(
+/// `btn` that keeps its resting look under the pointer, for buttons inside a glow
+/// (`ui::glow`), which animates the hover and press instead. Disabled still dims.
+pub fn btn_calm(
     t: Tokens,
     variant: Variant,
     radius: f32,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     let base = btn(t, variant);
     move |theme, status| {
+        let status = match status {
+            button::Status::Hovered | button::Status::Pressed => button::Status::Active,
+            other => other,
+        };
         let mut style = base(theme, status);
         style.border.radius = radius.into();
         style
@@ -342,13 +347,47 @@ pub fn badge(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// A filled, borderless capsule for the notch's chips (model, context).
+pub fn chip(t: Tokens, light: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(t.muted_foreground),
+        background: Some(notch_surface(light).into()),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// [`select`] as a filled capsule, for menus inside the notch.
+pub fn chip_select(
+    t: Tokens,
+    light: bool,
+) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
+    move |_, status| pick_list::Style {
+        text_color: t.muted_foreground,
+        placeholder_color: t.muted_foreground,
+        handle_color: t.muted_foreground,
+        background: Background::Color(if matches!(status, pick_list::Status::Hovered) {
+            mix(notch_surface(light), t.foreground, 0.06)
+        } else {
+            notch_surface(light)
+        }),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+    }
+}
+
 /// Filled chat bubble for the user's own messages.
 pub fn bubble(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(t.secondary.into()),
         text_color: Some(t.foreground),
         border: Border {
-            radius: 14.0.into(),
+            radius: 18.0.into(),
             ..Border::default()
         },
         ..Default::default()

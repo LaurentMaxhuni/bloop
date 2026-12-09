@@ -288,14 +288,17 @@ impl Island {
                     .min(1.0);
             let color = style::mix(t.muted_foreground, t.foreground, near);
             tabs = tabs.push(
-                button(
-                    container(text(label).size(12).font(MEDIUM).color(color))
-                        .center_x(Length::Fill),
-                )
-                .padding([6, 8])
-                .width(Length::Fill)
-                .style(style::btn(t, Variant::Bare))
-                .on_press(Message::Slides(Action::Show(index))),
+                self.glow(
+                    button(
+                        container(text(label).size(12).font(MEDIUM).color(color))
+                            .center_x(Length::Fill),
+                    )
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .style(style::btn(t, Variant::Bare))
+                    .on_press(Message::Slides(Action::Show(index))),
+                    999.0,
+                ),
             );
         }
         let at = (self.slides.tab.value * 10.0).clamp(0.0, (SLIDES as f32 - 1.0) * 1000.0);
@@ -502,7 +505,7 @@ impl Island {
             } else {
                 Space::new().height(18).into()
             };
-            button(
+            let tile = button(
                 column![glyph, text(label).size(11).wrapping(text::Wrapping::None)]
                     .spacing(6)
                     .align_x(Alignment::Center)
@@ -510,7 +513,7 @@ impl Island {
             )
             .padding([12, 4])
             .width(Length::Fill)
-            .style(style::btn_round(
+            .style(style::btn_calm(
                 t,
                 if on {
                     Variant::Primary
@@ -519,7 +522,8 @@ impl Island {
                 },
                 TILE_RADIUS,
             ))
-            .on_press(message)
+            .on_press(message);
+            self.glow(tile, TILE_RADIUS)
         };
         let focusing = self
             .companion

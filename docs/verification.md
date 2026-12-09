@@ -1300,3 +1300,7 @@ Not checked:
   slide shift settling and snapping under reduce motion.
 - Not checked: the hover pill's bounce on screen (that needs a real pointer), the slide
   change on screen, Windows 10 font fallback, and other DPI scales.
+- Hover and press glow: unit tests cover the fade in and out, the press going down
+  faster than it comes back, and snapping. Not seen on screen: that needs a real pointer.
+- Chat panel restyle: built and tested, but not captured on screen. The user was using
+  the desktop, and their clicks dismissed the debug-opened notch.

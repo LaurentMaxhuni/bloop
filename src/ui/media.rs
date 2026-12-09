@@ -219,10 +219,13 @@ impl Island {
                 } else {
                     text(word).size(12).into()
                 };
-                button(container(label).center(size + 18.0))
-                    .padding(0)
-                    .style(style::btn_round(t, Variant::Ghost, 999.0))
-                    .on_press_maybe(enabled.then_some(Message::Media(c)))
+                self.glow(
+                    button(container(label).center(size + 18.0))
+                        .padding(0)
+                        .style(style::btn_calm(t, Variant::Ghost, 999.0))
+                        .on_press_maybe(enabled.then_some(Message::Media(c))),
+                    999.0,
+                )
             };
             let (play_icon, play_word) = if track.playing {
                 (Icon::Pause, "Pause")
