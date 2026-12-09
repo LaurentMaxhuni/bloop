@@ -295,7 +295,7 @@ impl Island {
     fn make_it_yours(&self) -> Element<'_, Message> {
         let preview = |light: bool| {
             let p = Tokens::new(light);
-            let selected = self.config.theme != ThemeChoice::System && self.light() == light;
+            let selected = self.config.theme != ThemeChoice::System && self.light_target() == light;
             button(
                 column![
                     container(mini_notch(

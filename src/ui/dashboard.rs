@@ -527,7 +527,11 @@ impl Island {
         let t = self.tokens();
         let swatches =
             Accent::ALL.iter().fold(row![].spacing(8), |row, &accent| {
-                let colour = style::Tokens::with_accent(self.light(), accent).primary;
+                let colour = style::blend(
+                    style::Tokens::with_accent(false, accent).primary,
+                    style::Tokens::with_accent(true, accent).primary,
+                    self.theme_blend(),
+                );
                 let selected = accent == self.config.accent;
                 row.push(
                     button(

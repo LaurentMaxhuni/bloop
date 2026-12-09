@@ -27,17 +27,18 @@ const PRESS_ALPHA: f32 = 0.06;
 /// How much a pressed button shrinks.
 const PRESS_SHRINK: f32 = 0.04;
 
-/// Wraps `content` (normally a button) with an animated hover highlight of `radius`.
+/// Wraps `content` (normally a button) with an animated hover highlight of `radius`,
+/// drawn in `tint` (black on the light theme, white on the dark one, blended between).
 pub fn glow<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     radius: f32,
-    light: bool,
+    tint: Color,
     animate: bool,
 ) -> Element<'a, Message> {
     Element::new(Glow {
         content: content.into(),
         radius,
-        tint: if light { Color::BLACK } else { Color::WHITE },
+        tint,
         animate,
     })
 }
