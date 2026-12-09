@@ -1,4 +1,7 @@
 mod app_window;
+mod appear;
+use appear::appear;
+mod chat_motion;
 mod chats;
 mod companion;
 mod dashboard;
@@ -185,6 +188,8 @@ pub enum Message {
     CancelEdit,
     /// Copy a reply's code block (or a whole reply) to the clipboard.
     CopyCode(String),
+    /// A copy's check has shown long enough, unless a newer copy came since.
+    CopyExpired(u64),
     /// A link in a reply was clicked.
     OpenLink(String),
     Provider(Provider),
@@ -317,8 +322,12 @@ pub struct Island {
     reveal: Option<usize>,
     /// The reaction Bloop has once the newest reply has finished typing out.
     after_reveal: Option<Mood>,
-    /// The code block last copied, so its button reads "Copied".
+    /// The code block or reply last copied, so its button shows a check for a moment.
     copied: Option<String>,
+    /// Counts copies, so only the newest one's timer clears the check.
+    copy_generation: u64,
+    /// The chat's micro-animations (send button, bubbles, reply, shake, copy).
+    fx: chat_motion::ChatMotion,
     input: String,
     /// The input holds the last prompt for Edit & resend.
     editing: bool,
@@ -479,6 +488,8 @@ impl Island {
             reveal: None,
             after_reveal: None,
             copied: None,
+            copy_generation: 0,
+            fx: chat_motion::ChatMotion::default(),
             input: String::new(),
             editing: false,
             recall: None,
@@ -881,6 +892,23 @@ impl Island {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.sync_chat_motion();
+        task
+    }
+
+    /// Points the send button's spring at what the composer now shows; under reduce
+    /// motion every chat effect is at its end at once, so no frame is ever asked for.
+    fn sync_chat_motion(&mut self) {
+        let stop = self.request.is_some();
+        let shown = stop || !self.input.trim().is_empty() || self.attachment.is_some();
+        self.fx.set_send(shown, stop);
+        if self.reduce_motion() {
+            self.fx.snap();
+        }
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         if self.quitting
             && !matches!(
                 message,
@@ -1176,11 +1204,13 @@ impl Island {
                 self.last_frame = Some(now);
                 if self.reduce_motion() {
                     self.slides.snap();
+                    self.fx.snap();
                 } else {
                     self.slides.step(dt);
+                    self.fx.step(dt);
                 }
                 if !self.animating() {
-                    if !self.slides.moving() {
+                    if !self.slides.moving() && !self.fx.moving() {
                         self.last_frame = None;
                     }
                     return Task::none();
@@ -1274,7 +1304,10 @@ impl Island {
                 let Some(prompt) = self.turns.last().map(|t| t.user.clone()) else {
                     return Task::none();
                 };
-                return self.send_prompt(prompt, true);
+                let task = self.send_prompt(prompt, true);
+                // The same words again: the bubble stays put; only the new reply rises.
+                self.fx.bubble = None;
+                return task;
             }
             Message::EditLast => {
                 if self.request.is_some() || self.loading {
@@ -1296,11 +1329,16 @@ impl Island {
                     if let Some(turn) = self.turns.last_mut() {
                         turn.assistant.push_str(&delta);
                     }
+                    let started = self.shown_last().is_empty();
                     if self.reveal == Some(0) {
                         // Show the first characters straight away; ticks type out the rest.
                         self.advance_reveal();
                     }
                     self.sync_replies();
+                    if started && !self.shown_last().is_empty() && !self.reduce_motion() {
+                        self.fx
+                            .reply_started(self.chat.id, self.turns.len().saturating_sub(1));
+                    }
                     return self.scroll();
                 }
             }
@@ -1325,6 +1363,7 @@ impl Island {
                         self.status = error;
                         self.finish_reveal();
                         self.react(Mood::Mad, 2.0);
+                        self.shake_last();
                         let failed = self.notify(live::Notice::Error, "Reply failed".into());
                         presence = Task::batch([presence, failed]);
                     }
@@ -1335,8 +1374,25 @@ impl Island {
             }
             Message::Chunk(..) | Message::Finished(..) => {}
             Message::CopyCode(code) => {
+                if self.copied.as_deref() != Some(code.as_str()) && !self.reduce_motion() {
+                    self.fx.copy_swapped(&code);
+                }
                 self.copied = Some(code.clone());
-                return iced::clipboard::write(code);
+                self.copy_generation += 1;
+                let generation = self.copy_generation;
+                let expire =
+                    Task::perform(async { tokio::time::sleep(COPIED_FOR).await }, move |()| {
+                        Message::CopyExpired(generation)
+                    });
+                return Task::batch([iced::clipboard::write(code), expire]);
+            }
+            Message::CopyExpired(generation) => {
+                if generation == self.copy_generation
+                    && let Some(copied) = self.copied.take()
+                    && !self.reduce_motion()
+                {
+                    self.fx.copy_swapped(&copied);
+                }
             }
             Message::OpenLink(url) => {
                 if let Err(error) = platform::open_url(&url) {
@@ -1344,6 +1400,9 @@ impl Island {
                 }
             }
             Message::Cancel => {
+                if self.request.is_some() {
+                    self.shake_last();
+                }
                 let collapse = self.cancel();
                 self.status = "Stopped. Partial reply kept out of model context.".into();
                 self.react(Mood::Mad, 1.2);
@@ -2069,6 +2128,8 @@ impl Island {
         };
         self.opening = None;
         self.turns.clear();
+        // Nothing from the last chat plays on in this one.
+        self.fx.forget();
         self.recall = None;
         self.replies.clear();
         self.finish_reveal();
@@ -2187,7 +2248,10 @@ impl Island {
         }
         self.reveal = (!self.reduce_motion()).then_some(0);
         self.sync_replies();
-        self.input.clear();
+        let typed = std::mem::take(&mut self.input);
+        if !self.reduce_motion() {
+            self.fx.sent(self.chat.id, self.turns.len() - 1, typed);
+        }
         self.status.clear();
         self.opening = None;
         self.touch_chat();
@@ -2465,9 +2529,10 @@ impl Island {
         !self.spring.settled()
     }
 
-    /// Something drawn needs redraw-synced frames: the notch itself or the slides' tabs.
+    /// Something drawn needs redraw-synced frames: the notch itself, the slides' tabs or
+    /// the chat's micro-animations.
     fn moving(&self) -> bool {
-        self.animating() || self.slides.moving()
+        self.animating() || self.slides.moving() || self.fx.moving()
     }
 
     fn reduce_motion(&self) -> bool {
@@ -3087,6 +3152,13 @@ impl Island {
         }
     }
 
+    /// Shakes the newest reply (it failed or was stopped).
+    fn shake_last(&mut self) {
+        if !self.reduce_motion() && !self.turns.is_empty() {
+            self.fx.shake(self.chat.id, self.turns.len() - 1);
+        }
+    }
+
     /// Shows the newest reply in full at once and drops any pending reaction.
     fn finish_reveal(&mut self) {
         self.reveal = None;
@@ -3136,11 +3208,20 @@ impl Island {
                 ));
         }
         let last = self.turns.len().saturating_sub(1);
+        let fill = self.notch_fill();
+        let chat = self.chat.id;
         for (index, turn) in self.turns.iter().enumerate() {
-            let bubble = container(prose(&turn.user).size(14))
-                .padding([8, 12])
-                .max_width(380)
-                .style(style::bubble(t));
+            // A new bubble rises from the composer into the gap below it.
+            let bubble = appear(
+                container(prose(&turn.user).size(14))
+                    .padding([8, 12])
+                    .max_width(380)
+                    .style(style::bubble(t)),
+            )
+            .look(self.fx.bubble_look(chat, index))
+            .anchor(1.0, 1.0)
+            .veil(fill, 18.0)
+            .clip(chat_motion::BUBBLE_RISE);
             let mut label = row![].spacing(8).align_y(Alignment::Center);
             let (mood, since) = self.reply_mood(index);
             if self.config.mascot {
@@ -3173,11 +3254,22 @@ impl Island {
             }
             let shown = self.shown(index);
             let reply: Option<Element<'_, Message>> = match self.replies.get(index) {
-                // Bloop's face (or, without the mascot, "is thinking…") says enough.
+                // Waiting for the first word: typing dots beside Bloop's thinking face.
+                _ if shown.is_empty() && streaming => Some(self.typing_dots()),
                 _ if shown.is_empty() => None,
                 Some(reply) => Some(reply.view(t, self.copied.as_deref(), self.icons_ready)),
                 None => Some(text(shown).size(14).into()),
             };
+            // The reply fades up as it starts; the typewriter grows it from there.
+            let reply = reply.map(|reply| {
+                Element::from(
+                    appear(reply)
+                        .look(self.fx.reply_look(chat, index))
+                        .anchor(0.0, 0.0)
+                        .veil(fill, 0.0)
+                        .clip(chat_motion::REPLY_RISE),
+                )
+            });
             let mut entry = column![label].spacing(4);
             if let Some(reply) = reply {
                 entry = entry.push(reply);
@@ -3185,6 +3277,8 @@ impl Island {
             if let Some(actions) = self.reply_actions(index, turn) {
                 entry = entry.push(actions);
             }
+            // A failed or stopped reply shakes its head.
+            let entry = appear(entry).look(self.fx.shake_look(chat, index));
             history = history
                 .push(row![Space::new().width(Length::Fill), bubble])
                 .push(entry);
@@ -3229,7 +3323,14 @@ impl Island {
                 .align_y(Alignment::Center),
             );
         }
-        let input = text_input("What's on your mind?", &self.input)
+        let ghost = self.fx.ghost();
+        // The placeholder waits until the sent text has lifted away.
+        let placeholder = if ghost.is_some() {
+            ""
+        } else {
+            "What's on your mind?"
+        };
+        let input = text_input(placeholder, &self.input)
             .id("prompt")
             .padding([8, 6])
             .size(14)
@@ -3254,6 +3355,31 @@ impl Island {
                     .then_some(Message::Send),
             )
         };
+        let surface = style::notch_surface(self.light());
+        // The send button springs in once there is something to send, and pops into Stop.
+        let action = appear(action)
+            .look(self.fx.send_look())
+            .veil(surface, 999.0)
+            .clip(0.0);
+        // The sent text lifts out of the field as the field clears. Always a stack, so the
+        // field keeps its focus when the ghost comes and goes.
+        let ghost: Element<'_, Message> = match ghost {
+            Some((typed, look)) => appear(
+                container(
+                    text(typed.to_owned())
+                        .size(14)
+                        .wrapping(text::Wrapping::None),
+                )
+                .padding([8, 6])
+                .width(Length::Fill),
+            )
+            .look(look)
+            .veil(surface, 0.0)
+            .clip(0.0)
+            .into(),
+            None => Space::new().into(),
+        };
+        let input = stack![input, ghost].width(Length::Fill);
         // A filled capsule, like a message field on a phone: no outline, a round send.
         body = body.push(
             container(row![input, action].spacing(8).align_y(Alignment::Center))
@@ -3263,7 +3389,7 @@ impl Island {
                     left: 12.0,
                     right: 4.0,
                 })
-                .style(style::tile(style::notch_surface(self.light()), 999.0)),
+                .style(style::tile(surface, 999.0)),
         );
         let idle = self.request.is_none() && !self.loading;
         let mut footer = row![self.model_switcher(), self.context_selector()]
@@ -3395,6 +3521,27 @@ impl Island {
         )
     }
 
+    /// Three dots in a wave while Bloop waits for the first word; still under reduce motion.
+    fn typing_dots(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let at = if self.reduce_motion() {
+            0.25
+        } else {
+            self.now.saturating_duration_since(self.born).as_secs_f32()
+        };
+        container(
+            canvas(chat_motion::Dots {
+                t: at,
+                color: t.muted_foreground,
+            })
+            .width(chat_motion::DOTS_SIZE.width)
+            .height(chat_motion::DOTS_SIZE.height),
+        )
+        .padding([9, 12])
+        .style(style::tile(style::notch_surface(self.light()), 999.0))
+        .into()
+    }
+
     /// Copy under every finished reply; Retry and Edit under the last one too.
     /// Hidden while a reply streams or types out.
     fn reply_actions(&self, index: usize, turn: &Turn) -> Option<Element<'_, Message>> {
@@ -3405,7 +3552,7 @@ impl Island {
         let mut actions = row![].spacing(2).align_y(Alignment::Center);
         if !turn.assistant.is_empty() {
             let copied = self.copied.as_deref() == Some(turn.assistant.as_str());
-            actions = actions.push(if copied {
+            let button = if copied {
                 self.small_button(
                     Icon::Check,
                     "Copied",
@@ -3419,7 +3566,14 @@ impl Island {
                     "Copy reply",
                     Message::CopyCode(turn.assistant.clone()),
                 )
-            });
+            };
+            // The check pops in after a copy, and the copy icon back once it expires.
+            actions = actions.push(
+                appear(button)
+                    .look(self.fx.copy_look(&turn.assistant))
+                    .veil(self.notch_fill(), style::RADIUS)
+                    .clip(0.0),
+            );
         }
         if last && !self.loading {
             actions = actions
@@ -3751,6 +3905,8 @@ fn place(rect: iced::Rectangle, inner: Element<'_, Message>) -> Element<'_, Mess
 /// How long the pointer rests on a control before its tooltip shows. Iced redraws once
 /// when the time is up, so waiting costs nothing while idle.
 const TOOLTIP_DELAY: Duration = Duration::from_millis(700);
+/// How long a copy button shows its check.
+const COPIED_FOR: Duration = Duration::from_millis(1200);
 /// Space between a control and the tooltip below it, in logical pixels.
 const TOOLTIP_GAP: f32 = 4.0;
 
@@ -4417,6 +4573,247 @@ mod tests {
         let _ = app.update(Message::Slides(slides::Action::Show(0)));
         assert!(!app.moving());
         assert_eq!(app.slides.tab.value, 0.0);
+    }
+
+    /// A ready app with chat motion on, whatever this machine's animation setting is.
+    fn moving_app() -> Island {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app
+    }
+
+    /// Runs frames until nothing moves (at most 10 s of them); returns the time after.
+    fn settle(app: &mut Island, from: Instant) -> Instant {
+        let mut at = from;
+        for _ in 0..600 {
+            if !app.moving() {
+                return at;
+            }
+            at = run_frames(app, at, 1);
+        }
+        panic!("the chat never settled: {:?}", app.fx);
+    }
+
+    #[test]
+    fn the_send_button_springs_in_and_out_with_the_text() {
+        let mut app = moving_app();
+        assert!(!app.moving());
+        assert_eq!(app.fx.send_look().scale, 0.0, "nothing to send: hidden");
+        let _ = app.update(Message::Input("h".into()));
+        assert!(app.moving(), "frames start");
+        let t = run_frames(&mut app, Instant::now(), 2);
+        let partway = app.fx.send_look();
+        assert!(partway.scale > 0.0 && partway.scale != 1.0, "{partway:?}");
+        let t = settle(&mut app, t);
+        assert_eq!(app.fx.send_look(), appear::Look::REST);
+        // More typing changes nothing.
+        let _ = app.update(Message::Input("hi".into()));
+        assert!(!app.moving());
+        let _ = app.update(Message::Input("  ".into()));
+        assert!(app.moving());
+        settle(&mut app, t);
+        assert_eq!(app.fx.send_look().scale, 0.0);
+    }
+
+    #[test]
+    fn the_send_button_pops_into_stop_and_back() {
+        let mut app = moving_app();
+        let _ = app.update(Message::Input("hello".into()));
+        let t = settle(&mut app, Instant::now());
+        let _task = app.update(Message::Send);
+        assert!(!app.fx.pop.settled(), "the icon pops into Stop");
+        assert!(app.fx.send_look().scale < 1.0);
+        let t = settle(&mut app, t);
+        assert_eq!(app.fx.send_look(), appear::Look::REST, "Stop stays shown");
+        let id = app.request_id;
+        let _ = app.update(Message::Finished(id, Ok(())));
+        app.finish_reveal();
+        assert!(app.moving(), "Stop leaves, nothing typed");
+        settle(&mut app, t);
+        assert_eq!(app.fx.send_look().scale, 0.0);
+    }
+
+    #[test]
+    fn a_sent_bubble_rises_once_and_never_on_a_rebuild_or_a_chat_switch() {
+        let mut app = moving_app();
+        let window = app.window.unwrap();
+        app.input = "hello".into();
+        let _task = app.update(Message::Send);
+        let chat = app.chat.id;
+        let start = app.fx.bubble_look(chat, 0);
+        assert_eq!(start.offset.y, chat_motion::BUBBLE_RISE);
+        assert_eq!(start.alpha, 0.0);
+        let (typed, _) = app
+            .fx
+            .ghost()
+            .expect("the sent text lifts out of the field");
+        assert_eq!(typed, "hello");
+        assert!(app.input.is_empty());
+        // Building the view doesn't step or restart anything.
+        let _ = app.view(window);
+        assert_eq!(app.fx.bubble_look(chat, 0), start);
+        let t = settle(&mut app, Instant::now());
+        assert_eq!(app.fx.bubble_look(chat, 0), appear::Look::REST);
+        assert!(app.fx.ghost().is_none());
+        // Rebuilds, ticks and a reply don't replay it.
+        let _ = app.view(window);
+        let _ = app.update(Message::Tick(t));
+        let id = app.request_id;
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta("hi".into())));
+        assert_eq!(app.fx.bubble_look(chat, 0), appear::Look::REST);
+        let _ = app.update(Message::Finished(id, Ok(())));
+        app.finish_reveal();
+        settle(&mut app, t);
+
+        // Mid-rise, another chat opens: nothing carries over, even at the same index.
+        exchange(&mut app, "second", "two");
+        assert_ne!(app.fx.bubble_look(chat, 1), appear::Look::REST);
+        let _ = app.update(Message::NewChat);
+        assert!(app.fx.bubble.is_none() && app.fx.reply.is_none());
+        app.input = "fresh".into();
+        let _task = app.update(Message::Send);
+        assert_eq!(
+            app.fx.bubble_look(chat, 0),
+            appear::Look::REST,
+            "keyed to its own chat"
+        );
+        assert_ne!(app.fx.bubble_look(app.chat.id, 0), appear::Look::REST);
+    }
+
+    #[test]
+    fn retry_keeps_the_bubble_still_and_the_reply_rises_again() {
+        let mut app = moving_app();
+        exchange(&mut app, "hello", "bad");
+        let t = settle(&mut app, Instant::now());
+        let _task = app.update(Message::Retry);
+        let chat = app.chat.id;
+        assert_eq!(app.fx.bubble_look(chat, 0), appear::Look::REST);
+        assert!(app.fx.ghost().is_none(), "nothing was typed");
+        let id = app.request_id;
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta("better".into())));
+        assert_ne!(app.fx.reply_look(chat, 0), appear::Look::REST);
+        settle(&mut app, t);
+    }
+
+    #[test]
+    fn the_reply_fades_up_once_when_its_first_text_shows() {
+        let mut app = moving_app();
+        app.input = "hello".into();
+        let _task = app.update(Message::Send);
+        let chat = app.chat.id;
+        let id = app.request_id;
+        assert_eq!(
+            app.fx.reply_look(chat, 0),
+            appear::Look::REST,
+            "nothing yet"
+        );
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta("Hi".into())));
+        let start = app.fx.reply_look(chat, 0);
+        assert_eq!(start.offset.y, chat_motion::REPLY_RISE);
+        assert_eq!(start.alpha, 0.0);
+        let t = run_frames(&mut app, Instant::now(), 3);
+        let partway = app.fx.reply_look(chat, 0);
+        // More text doesn't restart it.
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta(" there".into())));
+        assert_eq!(app.fx.reply_look(chat, 0), partway);
+        assert!(partway.alpha > 0.0 && partway.offset.y < chat_motion::REPLY_RISE);
+        settle(&mut app, t);
+        assert_eq!(app.fx.reply_look(chat, 0), appear::Look::REST);
+    }
+
+    #[test]
+    fn waiting_dots_need_no_frames_of_their_own() {
+        let mut app = moving_app();
+        app.input = "hello".into();
+        let _task = app.update(Message::Send);
+        settle(&mut app, Instant::now());
+        // Still waiting for the first word: the dots ride the mascot's ticks, no frames.
+        assert!(app.request.is_some() && app.shown_last().is_empty());
+        assert!(!app.moving());
+        assert!(app.mood().animated(), "the 33 ms tick runs while thinking");
+        let _ = app.view(app.window.unwrap());
+    }
+
+    #[test]
+    fn an_error_or_a_stop_shakes_the_reply_and_quitting_does_not() {
+        let mut app = moving_app();
+        app.input = "hello".into();
+        let _task = app.update(Message::Send);
+        let t = settle(&mut app, Instant::now());
+        let id = app.request_id;
+        let _ = app.update(Message::Finished(id, Err("boom".into())));
+        let chat = app.chat.id;
+        assert!(app.fx.shake.is_some());
+        let t = run_frames(&mut app, t, 3);
+        assert!(app.fx.shake_look(chat, 0).offset.x.abs() > 0.5);
+        let t = settle(&mut app, t);
+        assert_eq!(app.fx.shake_look(chat, 0), appear::Look::REST);
+
+        app.input = "again".into();
+        let _task = app.update(Message::Send);
+        let t = settle(&mut app, t);
+        let _ = app.update(Message::Cancel);
+        assert!(app.fx.shake.is_some(), "a stop shakes");
+        let t = settle(&mut app, t);
+        // Cancel with nothing running doesn't.
+        let _ = app.update(Message::Cancel);
+        assert!(app.fx.shake.is_none());
+
+        app.input = "last".into();
+        let _task = app.update(Message::Send);
+        settle(&mut app, t);
+        let _ = app.update(Message::Quit);
+        assert!(app.fx.shake.is_none(), "quitting isn't a failure");
+    }
+
+    #[test]
+    fn a_copy_shows_its_check_for_a_moment() {
+        let mut app = moving_app();
+        exchange(&mut app, "hello", "the answer");
+        let t = settle(&mut app, Instant::now());
+        let _task = app.update(Message::CopyCode("the answer".into()));
+        assert_eq!(app.copied.as_deref(), Some("the answer"));
+        assert_eq!(
+            app.fx.copy_look("the answer").alpha,
+            0.0,
+            "the check pops in"
+        );
+        let first = app.copy_generation;
+        let t = settle(&mut app, t);
+        // Copied again before the first timer: only the newest timer clears it.
+        let _task = app.update(Message::CopyCode("the answer".into()));
+        assert!(!app.moving(), "same button, no second pop");
+        let _ = app.update(Message::CopyExpired(first));
+        assert_eq!(app.copied.as_deref(), Some("the answer"), "stale timer");
+        let _ = app.update(Message::CopyExpired(app.copy_generation));
+        assert_eq!(app.copied, None, "expired");
+        assert!(app.moving(), "the copy icon pops back");
+        settle(&mut app, t);
+        assert_eq!(app.fx.copy_look("the answer"), appear::Look::REST);
+        assert_eq!(COPIED_FOR, Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn reduce_motion_snaps_every_chat_effect() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::On;
+        let _ = app.update(Message::Input("hello".into()));
+        assert!(!app.moving());
+        assert_eq!(app.fx.send_look(), appear::Look::REST, "shown at once");
+        let _task = app.update(Message::Send);
+        assert!(!app.moving());
+        let chat = app.chat.id;
+        assert_eq!(app.fx.bubble_look(chat, 0), appear::Look::REST);
+        assert!(app.fx.ghost().is_none());
+        let id = app.request_id;
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta("Hi".into())));
+        assert_eq!(app.fx.reply_look(chat, 0), appear::Look::REST);
+        let _ = app.update(Message::Cancel);
+        assert_eq!(app.fx.shake_look(chat, 0), appear::Look::REST);
+        let _task = app.update(Message::CopyCode("Hi".into()));
+        assert_eq!(app.fx.copy_look("Hi"), appear::Look::REST);
+        assert!(!app.moving());
+        let _ = app.view(app.window.unwrap());
     }
 
     #[test]

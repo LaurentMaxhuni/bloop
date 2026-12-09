@@ -1304,3 +1304,33 @@ Not checked:
   faster than it comes back, and snapping. Not seen on screen: that needs a real pointer.
 - Chat panel restyle: built and tested, but not captured on screen. The user was using
   the desktop, and their clicks dismissed the debug-opened notch.
+
+## Chat micro-animations (2026-12-09)
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
+- `ui::chat_motion` unit tests check that each effect settles:
+  - the send button overshoots in and leaves without bouncing back;
+  - the Stop pop settles, and the same state again doesn't pop;
+  - the bubble rise, the composer ghost, the reply start and the copy pop;
+  - the shake peaks at 4 to 9 px, swings both ways and stops;
+  - the dots peak one after another;
+  - snapping ends every effect.
+- `ui::appear` tests check the rest look and that scaling keeps its anchor.
+- App tests in `ui.rs` drive `update` and `Message::Frame`:
+  - the send button follows the field;
+  - the bubble rises once and doesn't replay on a view rebuild, a tick, the reply, or
+    a chat switch, and effects are keyed to their chat;
+  - Retry doesn't re-rise the bubble;
+  - the reply fades up once and more text doesn't restart it;
+  - waiting asks for no frames of its own;
+  - an error and Stop shake, but Cancel with nothing running and Quit don't;
+  - the copy check clears after its own timer and ignores a stale one;
+  - reduce motion snaps everything and asks for no frames.
+- **Not seen on screen.** bloop wasn't launched, because the installed copy was running
+  and the user was using the desktop. None of the following was checked by eye:
+  - the motion itself and the spring feel;
+  - whether the veils match the surfaces (`notch_fill` in the history, the capsule
+    colour in the composer), including in the light theme;
+  - whether the ghost text lines up with the field's own text;
+  - the layering inside the scrollable;
+  - the dots' look.

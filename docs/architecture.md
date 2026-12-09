@@ -708,3 +708,53 @@ the hover doesn't jump first. Reduce motion jumps straight to the end.
 The chat panel lost its divider. The prompt is a filled capsule with a round send
 button, the model and context chips are filled capsules (the model name ends in "…"
 rather than being cut mid-word), and the bubbles are rounder.
+
+### Chat micro-animations (2026-12-09)
+
+The chat now moves the way a phone's messages app does. Here is what animates:
+- **Send button.** It springs in, with a little overshoot, once there is something to
+  send, and leaves without one when the field empties. It pops into Stop while a reply
+  streams and pops back after.
+- **Sent message.** The new bubble rises 16 px from the composer side, growing from
+  96 % and fading in. The text it came from lifts 8 px out of the field and fades.
+- **Waiting.** Three dots wave in turn until the first word arrives.
+- **Reply.** It fades up 10 px as it starts, then the typewriter carries on as before.
+- **Errors and stops.** A failed or stopped reply shakes about 6 px from side to side.
+- **Copying.** The copy button pops to a check for 1.2 s, then back.
+
+Where the state lives and why:
+- The springs live in the app (`ui::chat_motion`), not in widget tree state. A tree
+  diffs by position, so a Retry, the oldest turn dropping off, or a chat switch would
+  hand the state to the wrong message or play it again.
+- The app starts each effect from an event: a send, the first text of a reply, an
+  error or Stop, a copy. Never from `view`.
+- Each effect is keyed by chat id and turn index and is dropped once it settles, so it
+  plays once.
+- Starting or opening a chat drops every effect.
+- Quit and other internal cancels don't shake. Only the Stop button and a failed reply
+  do.
+- Retry keeps the same bubble still, and only the new reply rises.
+- The send button's target is derived from the app state after every update, so the
+  many paths that change the field (typing, recall, suggestions, edit, commands,
+  attachments) all agree.
+
+How the frames are driven:
+- The springs step on the existing redraw-synced `Message::Frame`, which runs only while
+  `Island::moving()` is true. Nothing ticks once they settle.
+- The dots don't add frames. They are a pure function of `self.now`, which the mascot's
+  33 ms tick already advances while Bloop is thinking.
+- The copy check expires with a one-shot sleep tagged with a generation, so a later copy
+  isn't cleared early.
+- Under reduce motion every effect is at its end at once, and the dots stand still.
+
+`ui::appear` is a stateless draw-only wrapper:
+- It translates and scales with `with_transformation`, so layout never changes. The
+  `follow` and scroll logic are untouched, and hit-testing stays put.
+- Iced has no group opacity, so a fade is a veil: a quad in the colour of the surface
+  underneath, drawn in its own layer. Within one layer Iced draws quads before text, so
+  a veil in the same layer would leave the text showing.
+- A layer inside a scrollable isn't clipped by the scrollable, so each clip meets the
+  draw viewport. A rising item is clipped to its own bounds plus the gap below it.
+- At rest the content draws directly, with no layers.
+- The composer is always a `stack![input, ghost]`, so the field keeps its focus when the
+  ghost text comes and goes. While the ghost is there the placeholder is empty.
