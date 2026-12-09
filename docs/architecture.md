@@ -758,3 +758,10 @@ How the frames are driven:
 - At rest the content draws directly, with no layers.
 - The composer is always a `stack![input, ghost]`, so the field keeps its focus when the
   ghost text comes and goes. While the ghost is there the placeholder is empty.
+
+Some limits and side effects:
+- When the send button is hidden it takes no pointer, tooltip or click.
+- The dots are one line tall, so the first word doesn't shift the chat.
+- The copy button isn't a true crossfade: the new icon pops in and the old one is gone
+  at once.
+- Code blocks' "Copied" also clears after 1.2 s. It used to stay until the next copy.

@@ -1326,6 +1326,9 @@ Not checked:
   - an error and Stop shake, but Cancel with nothing running and Quit don't;
   - the copy check clears after its own timer and ignores a stale one;
   - reduce motion snaps everything and asks for no frames.
+- The tests build `chat_view` in each state: waiting with dots, mid-rise with the
+  ghost, the reply starting, mid-shake, the copy check, and reduce motion. This checks
+  that the view builds, not how it looks.
 - **Not seen on screen.** bloop wasn't launched, because the installed copy was running
   and the user was using the desktop. None of the following was checked by eye:
   - the motion itself and the spring feel;
@@ -1334,3 +1337,7 @@ Not checked:
   - whether the ghost text lines up with the field's own text;
   - the layering inside the scrollable;
   - the dots' look.
+  - With a very short reply, the actions row can appear while the reply is still
+    rising, and its top edge is briefly under the reply's veil.
+- No offscreen renderer exists here: tiny-skia is only the Windows fallback. Rendering
+  frames to images would need new test code, so it wasn't done.

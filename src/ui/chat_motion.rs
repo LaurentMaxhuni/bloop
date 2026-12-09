@@ -315,7 +315,8 @@ pub struct Dots {
     pub color: Color,
 }
 
-pub const DOTS_SIZE: Size = Size::new(34.0, 14.0);
+/// About one line of reply text tall, so the first word doesn't shift the chat.
+pub const DOTS_SIZE: Size = Size::new(30.0, 18.0);
 
 impl<Message> canvas::Program<Message> for Dots {
     type State = ();

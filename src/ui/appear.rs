@@ -35,6 +35,11 @@ impl Look {
         alpha: 1.0,
     };
 
+    /// Nothing of the content shows, so it takes no pointer, tooltip or click either.
+    pub fn hidden(&self) -> bool {
+        self.alpha <= 0.001 || self.scale <= 0.001
+    }
+
     pub fn at_rest(&self) -> bool {
         self.offset.x.abs() < 0.01
             && self.offset.y.abs() < 0.01
@@ -162,6 +167,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Appear<'_, Messag
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if self.look.hidden() {
+            return;
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -200,7 +208,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Appear<'_, Messag
             draw_content(renderer);
             return;
         }
-        if self.look.alpha <= 0.001 || self.look.scale <= 0.001 {
+        if self.look.hidden() {
             return;
         }
         let bounds = layout.bounds();
@@ -256,6 +264,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Appear<'_, Messag
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
+        if self.look.hidden() {
+            return mouse::Interaction::None;
+        }
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
             child(layout),
@@ -273,6 +284,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Appear<'_, Messag
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        if self.look.hidden() {
+            return None;
+        }
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             child(layout),
@@ -309,6 +323,19 @@ mod tests {
             },
         ] {
             assert!(!look.at_rest(), "{look:?}");
+            assert!(!look.hidden(), "{look:?}");
+        }
+        for look in [
+            Look {
+                alpha: 0.0,
+                ..Look::REST
+            },
+            Look {
+                scale: 0.0,
+                ..Look::REST
+            },
+        ] {
+            assert!(look.hidden(), "{look:?}");
         }
     }
 

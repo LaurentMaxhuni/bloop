@@ -3529,16 +3529,12 @@ impl Island {
         } else {
             self.now.saturating_duration_since(self.born).as_secs_f32()
         };
-        container(
-            canvas(chat_motion::Dots {
-                t: at,
-                color: t.muted_foreground,
-            })
-            .width(chat_motion::DOTS_SIZE.width)
-            .height(chat_motion::DOTS_SIZE.height),
-        )
-        .padding([9, 12])
-        .style(style::tile(style::notch_surface(self.light()), 999.0))
+        canvas(chat_motion::Dots {
+            t: at,
+            color: t.muted_foreground,
+        })
+        .width(chat_motion::DOTS_SIZE.width)
+        .height(chat_motion::DOTS_SIZE.height)
         .into()
     }
 
@@ -4623,6 +4619,7 @@ mod tests {
         let _task = app.update(Message::Send);
         assert!(!app.fx.pop.settled(), "the icon pops into Stop");
         assert!(app.fx.send_look().scale < 1.0);
+        let _ = app.chat_view();
         let t = settle(&mut app, t);
         assert_eq!(app.fx.send_look(), appear::Look::REST, "Stop stays shown");
         let id = app.request_id;
@@ -4649,6 +4646,8 @@ mod tests {
             .expect("the sent text lifts out of the field");
         assert_eq!(typed, "hello");
         assert!(app.input.is_empty());
+        // Mid-rise, with the ghost and the waiting dots.
+        let _ = app.chat_view();
         // Building the view doesn't step or restart anything.
         let _ = app.view(window);
         assert_eq!(app.fx.bubble_look(chat, 0), start);
@@ -4708,6 +4707,7 @@ mod tests {
             "nothing yet"
         );
         let _ = app.update(Message::Chunk(id, StreamEvent::Delta("Hi".into())));
+        let _ = app.chat_view();
         let start = app.fx.reply_look(chat, 0);
         assert_eq!(start.offset.y, chat_motion::REPLY_RISE);
         assert_eq!(start.alpha, 0.0);
@@ -4731,7 +4731,11 @@ mod tests {
         assert!(app.request.is_some() && app.shown_last().is_empty());
         assert!(!app.moving());
         assert!(app.mood().animated(), "the 33 ms tick runs while thinking");
-        let _ = app.view(app.window.unwrap());
+        let _ = app.chat_view();
+        // Without the mascot the dots still get their ticks.
+        app.config.mascot = false;
+        assert!(app.mood().animated());
+        let _ = app.chat_view();
     }
 
     #[test]
@@ -4746,6 +4750,7 @@ mod tests {
         assert!(app.fx.shake.is_some());
         let t = run_frames(&mut app, t, 3);
         assert!(app.fx.shake_look(chat, 0).offset.x.abs() > 0.5);
+        let _ = app.chat_view();
         let t = settle(&mut app, t);
         assert_eq!(app.fx.shake_look(chat, 0), appear::Look::REST);
 
@@ -4778,6 +4783,7 @@ mod tests {
             0.0,
             "the check pops in"
         );
+        let _ = app.chat_view();
         let first = app.copy_generation;
         let t = settle(&mut app, t);
         // Copied again before the first timer: only the newest timer clears it.
@@ -4813,7 +4819,7 @@ mod tests {
         let _task = app.update(Message::CopyCode("Hi".into()));
         assert_eq!(app.fx.copy_look("Hi"), appear::Look::REST);
         assert!(!app.moving());
-        let _ = app.view(app.window.unwrap());
+        let _ = app.chat_view();
     }
 
     #[test]
