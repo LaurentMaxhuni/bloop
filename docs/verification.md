@@ -1304,3 +1304,27 @@ Not checked:
   faster than it comes back, and snapping. Not seen on screen: that needs a real pointer.
 - Chat panel restyle: built and tested, but not captured on screen. The user was using
   the desktop, and their clicks dismissed the debug-opened notch.
+
+## Now playing: art, position and motion (2026-12-09)
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass
+  (Windows x64).
+- The ignored real-session test (`media_thread_reports_volume_and_session`) ran against
+  this PC's media session. It read a timeline (202 s track, seekable) and decoded art
+  (150x83 thumbnail from a browser session). A Refresh with nothing changed still sent
+  nothing new. It only reads; it doesn't control playback.
+- Unit tests: GSMTC tick conversion and live streams without a length; art scaling;
+  extrapolation (playing, paused, past the end, rate, report age, clock skew); the
+  one-second tick and the live equalizer only on the open Music slide while playing
+  (not paused, not another slide, not the chat, not during a drag, not with reduce
+  motion for the bars); the seek drag; the play/pause cross-fade and the mute fade
+  settling and stopping frames; the skip nudge peaking between 8 and 12 px each way and
+  settling at 0; reduce motion and a closed notch snapping; art uploaded once per
+  picture and cleared without art; both layouts building with and without art.
+- **Not seen on screen.** bloop was not launched (the user's copy was running, and
+  they were using the desktop). The art's rounding, the slim sliders, the cross-fades,
+  the nudge, the self-animating equalizers and the layout fitting the slide's height are
+  untested visually. So are a real seek click, the tiny-skia fallback renderer drawing
+  rounded images, and other DPI scales.
+- Not checked: a Linux build (no Linux C toolchain here; CI covers it), and an app that
+  gives Windows a web URL for its art (see architecture.md).

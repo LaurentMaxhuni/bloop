@@ -708,3 +708,50 @@ the hover doesn't jump first. Reduce motion jumps straight to the end.
 The chat panel lost its divider. The prompt is a filled capsule with a round send
 button, the model and context chips are filled capsules (the model name ends in "…"
 rather than being cut mid-word), and the bubbles are rounder.
+
+
+### Now playing: art, position and motion (2026-12-09)
+
+The Music slide and the chat's media card now look and move like a phone's now-playing.
+
+- **Album art, event-driven.** The media thread reads the GSMTC thumbnail only when the
+  session's `MediaPropertiesChanged` fires or the current session changes, never on a
+  timer or on a Refresh. Windows' own decoders (`Windows.Graphics.Imaging`
+  `BitmapDecoder`, on the media thread) scale it so the longer side is at most 192 px and
+  hand back RGBA. Streams over 4 MiB or sources over 4096 px a side are skipped. The UI
+  turns each picture into one `image::Handle`, keyed by a hash of the pixels, so it is
+  uploaded once per picture, not once per report. Without art the equalizer tile stays.
+- **Why `image-without-codecs`, not `image`.** Iced's image widget needs the `image`
+  feature family. Plain `image` turns on every codec of the `image` crate.
+  `image-without-codecs` keeps the widget and the `image` crate with no codecs (plus
+  `kamadak-exif`, which iced's raster path always pulls in). Nothing in bloop decodes a
+  file with it: pixels arrive decoded, so the art is never decoded on the render thread
+  and a huge image can't stall a frame. Linux reports no media, so it never shows art.
+  The `windows` crate gains the `Graphics_Imaging` and `Storage_Streams` features, which
+  are bindings, not new crates.
+- **Position.** GSMTC's timeline (start, end, position, last-updated time) is read on
+  `TimelinePropertiesChanged`, along with the playback rate and whether seeking is
+  allowed. The platform keeps the raw report, so an unchanged session still sends
+  nothing new. The UI anchors the reported position to its own clock and extrapolates
+  while playing (`media::elapsed`). A one-second `time::every` runs only while the Music
+  slide shows a playing track with a length and nothing is being dragged, and it only
+  asks for a redraw. The chat card's bar moves only when the chat redraws anyway.
+- **Seek.** When the session allows it, the bar is a slim slider. Releasing a drag or a
+  click sends `MediaControl::Seek` (`TryChangePlaybackPositionAsync`, relative to the
+  timeline's start) and shows the new position at once. Otherwise it is a progress bar.
+- **Motion.** Three springs in `media::Fx`: the play/pause glyphs cross-fade and scale
+  into each other, skip next/previous kicks the title about 10 px that way and springs
+  back, and the mute glyph cross-fades while the volume fill dims. They step on the
+  notch's redraw-synced frames (`Island::moving`), only while they move, and snap under
+  reduce motion or while the notch is closed. Transport and mute buttons use the glow.
+- **Equalizers.** `media::LiveBars` is a canvas that animates itself: while live it asks
+  for a redraw every 33 ms and reads its own clock, so the view is not rebuilt for it.
+  It is live only on the Music slide while music plays and motion is on
+  (`music_eq_live`). The chat card's bars stay still, as before.
+- **Sliders.** `style::slim_slider`: a 4 px rounded rail filled up to the value, no knob
+  at rest; under the pointer the rail thickens to 6 px and a small knob appears.
+
+**Network.** bloop makes no request for the art. A media app hands GSMTC a stream
+reference. Browsers and Spotify supply the image bytes. If an app instead hands Windows a
+web URL, opening that reference could fetch it. This has not been seen, and bloop
+cannot tell the two apart.

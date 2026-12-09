@@ -27,7 +27,7 @@ pub enum Panel {
 
 pub const SLIDES: usize = 3;
 const NOW: usize = 0;
-const MUSIC: usize = 1;
+pub const MUSIC: usize = 1;
 /// The slides panel's height; its width is the pill's plus this.
 pub const HEIGHT: f32 = 252.0;
 pub const EXTRA_WIDTH: f32 = 160.0;

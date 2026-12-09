@@ -316,6 +316,38 @@ pub fn btn_calm(
     }
 }
 
+/// A slim rounded slider for the notch: a thin `fill` up to the value over a `rail`, no
+/// knob at rest; under the pointer the rail thickens and a small knob appears.
+pub fn slim_slider(
+    fill: Color,
+    rail: Color,
+) -> impl Fn(&Theme, iced::widget::slider::Status) -> iced::widget::slider::Style {
+    use iced::widget::slider;
+    move |_, status| {
+        let (width, knob) = match status {
+            slider::Status::Active => (4.0, 0.0),
+            slider::Status::Hovered => (6.0, 5.0),
+            slider::Status::Dragged => (6.0, 6.0),
+        };
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (fill.into(), rail.into()),
+                width,
+                border: Border {
+                    radius: (width / 2.0).into(),
+                    ..Border::default()
+                },
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle { radius: knob },
+                background: fill.into(),
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            },
+        }
+    }
+}
+
 /// The raised fill behind the selected tab: a step brighter than [`notch_surface`].
 pub fn notch_raised(light: bool) -> Color {
     hex(if light { 0xffffff } else { 0x2a2a2d })

@@ -151,6 +151,8 @@ pub enum Message {
     ShowDictationSetup,
     /// Media keys and volume from the notch.
     Media(platform::MediaControl),
+    /// Seek drags and the Music slide's position tick.
+    Music(media::Action),
     /// The dictation bubble's window exists; make it a no-activate overlay.
     BubbleOpened(window::Id),
     /// The slides panel: switching slides, opening the chat, the clock and the weather.
@@ -415,6 +417,8 @@ pub struct Island {
     dictation: dictation::State,
     /// What's playing and the volume, as Windows last reported.
     now_playing: platform::NowPlaying,
+    /// The Music UI's springs, decoded art and seek drag.
+    music: media::Fx,
     /// The open notch's slides (Now, Music, Controls) and which panel is showing.
     slides: slides::State,
     /// Recent notifications and the icon tile each one gets (see `live::Notice`).
@@ -539,6 +543,7 @@ impl Island {
             companion: companion::State::default(),
             dictation: dictation::State::default(),
             now_playing: platform::NowPlaying::default(),
+            music: media::Fx::default(),
             notices: Vec::new(),
             slides: slides::State::default(),
             wake: wake::State::default(),
@@ -857,6 +862,12 @@ impl Island {
                     .map(|_| Message::Slides(slides::Action::Clock)),
             );
         }
+        if self.progress_ticking() {
+            events.push(
+                iced::time::every(media::PROGRESS_TICK)
+                    .map(|_| Message::Music(media::Action::Tick)),
+            );
+        }
         if self.moving() {
             // Redraw-synced frames, only while the notch or its tabs move.
             events.push(window::frames().map(Message::Frame));
@@ -903,6 +914,7 @@ impl Island {
                 | Message::Deadline(_)
                 | Message::FullscreenPoll
                 | Message::Focus(..)
+                | Message::Music(media::Action::Tick)
         ) {
             self.last_activity = Instant::now();
             self.now = self.last_activity;
@@ -1032,7 +1044,7 @@ impl Island {
                 platform::Event::Toggle => return self.update(Message::Toggle),
                 platform::Event::Ask => return self.update(Message::AskClipboard),
                 platform::Event::Media(now) => {
-                    self.now_playing = now;
+                    self.media_report(now);
                     // Music playing pauses "Hey bloop" (lyrics aren't requests).
                     self.sync_wake_pause();
                 }
@@ -1176,11 +1188,13 @@ impl Island {
                 self.last_frame = Some(now);
                 if self.reduce_motion() {
                     self.slides.snap();
+                    self.music.snap();
                 } else {
                     self.slides.step(dt);
+                    self.music.step(dt);
                 }
                 if !self.animating() {
-                    if !self.slides.moving() {
+                    if !self.slides.moving() && !self.music.moving() {
                         self.last_frame = None;
                     }
                     return Task::none();
@@ -1857,6 +1871,7 @@ impl Island {
             Message::Wake(action) => return self.wake_action(action),
             Message::Talk(action) => return self.talk_action(action),
             Message::Media(control) => return self.media_control(control),
+            Message::Music(action) => return self.music_action(action),
             Message::BubbleOpened(id) => return self.bubble_opened(id),
             Message::Slides(action) => return self.slides_action(action),
             Message::ShowDictationSetup => {
@@ -2465,9 +2480,10 @@ impl Island {
         !self.spring.settled()
     }
 
-    /// Something drawn needs redraw-synced frames: the notch itself or the slides' tabs.
+    /// Something drawn needs redraw-synced frames: the notch itself, the slides' tabs or
+    /// the Music controls' springs.
     fn moving(&self) -> bool {
-        self.animating() || self.slides.moving()
+        self.animating() || self.slides.moving() || self.music.moving()
     }
 
     fn reduce_motion(&self) -> bool {
@@ -6025,6 +6041,7 @@ mod tests {
                     can_previous: true,
                     can_next: true,
                     can_toggle: true,
+                    ..Default::default()
                 }),
                 volume: Some((0.5, false)),
             },
@@ -6039,6 +6056,228 @@ mod tests {
         // A paused track doesn't take over the pill.
         app.now_playing.track.as_mut().unwrap().playing = false;
         assert_ne!(app.pill_status(), "♪ Song · Band");
+    }
+
+    fn music_report(playing: bool, art: Option<u64>) -> Message {
+        Message::Platform(platform::Event::Media(platform::NowPlaying {
+            track: Some(platform::Track {
+                title: "Song".into(),
+                artist: "Band".into(),
+                playing,
+                can_previous: true,
+                can_next: true,
+                can_toggle: true,
+                timeline: Some(platform::Timeline {
+                    position: 30.0,
+                    duration: 180.0,
+                    reported: 0,
+                    rate: 1.0,
+                    can_seek: true,
+                }),
+                art: art.map(|id| platform::Art {
+                    id,
+                    width: 2,
+                    height: 2,
+                    rgba: std::sync::Arc::from(vec![255u8; 16]),
+                }),
+            }),
+            volume: Some((0.5, false)),
+        }))
+    }
+
+    /// Opens the notch on the Music slide and lets the opening settle.
+    fn open_music(app: &mut Island) {
+        hover(app);
+        let _ = app.update(Message::OpenClick);
+        let _ = app.update(Message::Slides(slides::Action::Show(slides::MUSIC)));
+        assert!(app.is_open());
+        assert_eq!(app.slides.panel, slides::Panel::Slides);
+        run_frames(app, Instant::now(), 240);
+        assert!(!app.moving());
+    }
+
+    #[test]
+    fn progress_moves_on_from_the_report_only_while_playing() {
+        let t = platform::Timeline {
+            position: 30.0,
+            duration: 180.0,
+            reported: 0,
+            rate: 1.0,
+            can_seek: true,
+        };
+        assert_eq!(media::elapsed(&t, true, 0.0), 30.0);
+        assert_eq!(media::elapsed(&t, true, 12.5), 42.5);
+        assert_eq!(media::elapsed(&t, false, 12.5), 30.0, "paused holds");
+        assert_eq!(
+            media::elapsed(&t, true, 1000.0),
+            180.0,
+            "never past the end"
+        );
+        assert_eq!(media::elapsed(&t, true, -5.0), 30.0, "no going back");
+        let fast = platform::Timeline { rate: 2.0, ..t };
+        assert_eq!(media::elapsed(&fast, true, 10.0), 50.0);
+        // A report 4 s old was true 4 s ago; unknown or implausible ages count as fresh.
+        let now = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            media::anchor_for(10_000, 14_000, now),
+            now - Duration::from_secs(4)
+        );
+        assert_eq!(media::anchor_for(0, 14_000, now), now);
+        assert_eq!(
+            media::anchor_for(20_000, 14_000, now),
+            now,
+            "report from the future"
+        );
+        assert_eq!(
+            media::anchor_for(1, 1 + 7 * 3600 * 1000, now),
+            now,
+            "far too old"
+        );
+        assert_eq!(media::clock(0.0), "0:00");
+        assert_eq!(media::clock(65.9), "1:05");
+        assert_eq!(media::clock(3725.0), "1:02:05");
+    }
+
+    #[test]
+    fn progress_ticks_only_on_the_open_music_slide_while_playing() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        let _ = app.update(music_report(true, None));
+        assert!(!app.progress_ticking(), "closed notch");
+        assert!(!app.music_eq_live(), "closed notch");
+        open_music(&mut app);
+        assert!(app.progress_ticking());
+        assert!(app.music_eq_live());
+        // The tick only redraws: it isn't activity that keeps bloop awake.
+        let before = app.last_activity;
+        let _ = app.update(Message::Music(media::Action::Tick));
+        assert_eq!(app.last_activity, before);
+        let _ = app.update(music_report(false, None));
+        assert!(!app.progress_ticking(), "paused");
+        assert!(!app.music_eq_live(), "paused");
+        let _ = app.update(music_report(true, None));
+        let _ = app.update(Message::Slides(slides::Action::Show(0)));
+        assert!(!app.progress_ticking(), "another slide");
+        assert!(!app.music_eq_live(), "another slide");
+        let _ = app.update(Message::Slides(slides::Action::Show(slides::MUSIC)));
+        let _ = app.update(Message::Slides(slides::Action::OpenChat));
+        assert!(!app.progress_ticking(), "the chat's card never ticks");
+        assert!(!app.music_eq_live(), "the chat's card stays still");
+        let _ = app.update(Message::Slides(slides::Action::OpenSlides));
+        assert!(app.progress_ticking());
+        let _ = app.update(Message::Music(media::Action::Drag(90.0)));
+        assert!(!app.progress_ticking(), "no tick under a drag");
+        app.config.reduce_motion = ReduceMotion::On;
+        assert!(!app.music_eq_live(), "reduce motion keeps the bars still");
+    }
+
+    #[test]
+    fn seek_drag_shows_the_new_position_and_sends_once() {
+        let mut app = ready();
+        let _ = app.update(music_report(true, None));
+        let _ = app.update(Message::Music(media::Action::Drag(90.0)));
+        assert_eq!(app.music.seeking, Some(90.0));
+        let _ = app.update(Message::Music(media::Action::Release));
+        assert_eq!(app.music.seeking, None);
+        let timeline = app.now_playing.track.as_ref().unwrap().timeline.unwrap();
+        assert_eq!(timeline.position, 90.0);
+        // A second release without a drag does nothing.
+        let _ = app.update(Message::Music(media::Action::Release));
+        assert_eq!(app.music.seeking, None);
+    }
+
+    #[test]
+    fn play_morph_and_skip_nudge_spring_and_settle() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        let _ = app.update(music_report(false, None));
+        open_music(&mut app);
+        assert_eq!(app.music.play.value, 0.0);
+        let _ = app.update(music_report(true, None));
+        assert!(app.music.moving(), "the glyphs cross-fade");
+        assert!(app.moving(), "and ask for frames");
+        let mut at = run_frames(&mut app, Instant::now(), 4);
+        let mid = app.music.play.value;
+        assert!(mid > 0.0 && mid < 100.0, "{mid}");
+        at = run_frames(&mut app, at, 120);
+        assert_eq!(app.music.play.value, 100.0);
+        assert!(!app.moving(), "settled: no more frames");
+        // Next nudges the title forward 8-12 px and springs back.
+        let _ = app.update(Message::Media(platform::MediaControl::Next));
+        let mut peak: f32 = 0.0;
+        for _ in 0..120 {
+            at = run_frames(&mut app, at, 1);
+            peak = peak.max(app.music.nudge.value);
+        }
+        assert!((8.0..=12.0).contains(&peak), "peak {peak}");
+        assert_eq!(app.music.nudge.value, 0.0);
+        assert!(!app.moving());
+        let _ = app.update(Message::Media(platform::MediaControl::Previous));
+        let mut low: f32 = 0.0;
+        for _ in 0..120 {
+            at = run_frames(&mut app, at, 1);
+            low = low.min(app.music.nudge.value);
+        }
+        assert!((-12.0..=-8.0).contains(&low), "low {low}");
+        // Mute cross-fades too.
+        let _ = app.update(Message::Media(platform::MediaControl::ToggleMute));
+        assert!(app.music.moving());
+        run_frames(&mut app, at, 120);
+        assert_eq!(app.music.mute.value, 100.0);
+        assert!(!app.moving());
+    }
+
+    #[test]
+    fn music_motion_snaps_with_reduce_motion_or_a_closed_notch() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        // Closed: nothing shows the motion, so it jumps.
+        let _ = app.update(music_report(true, None));
+        assert_eq!(app.music.play.value, 100.0);
+        assert!(!app.music.moving());
+        let _ = app.update(Message::Media(platform::MediaControl::Next));
+        assert!(!app.music.moving(), "no nudge while closed");
+        app.config.reduce_motion = ReduceMotion::On;
+        open_music(&mut app);
+        let _ = app.update(music_report(false, None));
+        assert_eq!(app.music.play.value, 0.0);
+        let _ = app.update(Message::Media(platform::MediaControl::Next));
+        let _ = app.update(Message::Media(platform::MediaControl::ToggleMute));
+        assert_eq!(app.music.mute.value, 100.0);
+        assert!(!app.music.moving(), "reduce motion: no nudge, no fades");
+        // A spring caught mid-way by reduce motion snaps on the next frame.
+        app.music.nudge.velocity = 400.0;
+        let _ = app.update(Message::Frame(Instant::now()));
+        assert!(!app.music.moving());
+        assert_eq!(app.music.nudge.value, 0.0);
+    }
+
+    #[test]
+    fn art_uploads_once_per_picture() {
+        let mut app = ready();
+        let _ = app.update(music_report(true, Some(7)));
+        let first = app.music_art_id().unwrap();
+        assert_eq!(first.0, 7);
+        let _ = app.update(music_report(false, Some(7)));
+        assert_eq!(
+            app.music_art_id().unwrap(),
+            first,
+            "same picture, same handle"
+        );
+        let _ = app.update(music_report(true, Some(8)));
+        assert_eq!(app.music_art_id().unwrap().0, 8);
+        let _ = app.update(music_report(true, None));
+        assert!(
+            app.music_art_id().is_none(),
+            "falls back to the equalizer tile"
+        );
+        // Both layouts build with and without art.
+        open_music(&mut app);
+        assert!(app.music_card().is_some());
+        let _ = app.view(app.window.unwrap());
+        let _ = app.update(music_report(true, Some(9)));
+        assert!(app.media_row().is_some());
+        let _ = app.view(app.window.unwrap());
     }
 
     /// The overlay's pending send, as its timer would deliver it.

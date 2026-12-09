@@ -439,8 +439,10 @@ impl Island {
         if self.dictation.phase != Phase::Idle {
             return true;
         }
-        // Only the pill's equalizer moves: animating the open panel would rebuild the whole
-        // chat 30 times a second, so the panel's artwork tile stays still.
+        // Only the pill's equalizer moves here: animating the open panel would rebuild the
+        // whole chat 30 times a second, so the chat's media card stays still. The Music
+        // slide's equalizers animate themselves (`media::LiveBars` asks for redraws, not
+        // view rebuilds), gated by `music_eq_live`.
         self.presence.shape() == Shape::Compact
             && self.presence.message().is_none()
             && self.playing()
