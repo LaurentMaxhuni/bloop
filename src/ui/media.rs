@@ -652,10 +652,7 @@ impl Island {
             container(card)
                 .padding([12, 14])
                 .width(Length::Fill)
-                .style(style::tile(
-                    style::notch_surface(self.light()),
-                    super::slides::TILE_RADIUS,
-                ))
+                .style(style::tile(self.surface(), super::slides::TILE_RADIUS))
                 .into(),
         )
     }
@@ -679,10 +676,7 @@ impl Island {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_y(Length::Fill)
-                .style(style::tile(
-                    style::notch_surface(self.light()),
-                    super::slides::TILE_RADIUS,
-                ))
+                .style(style::tile(self.surface(), super::slides::TILE_RADIUS))
                 .into(),
         )
     }

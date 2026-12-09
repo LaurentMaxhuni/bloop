@@ -4,7 +4,7 @@
 
 use super::{Island, Message, SHOULDER, live, live::Notice};
 use crate::{
-    icons::{self, Icon},
+    icons::Icon,
     platform,
     presence::Shape,
     style::{self, MEDIUM, Variant},
@@ -304,18 +304,17 @@ impl Island {
         let at = (self.slides.tab.value * 10.0).clamp(0.0, (SLIDES as f32 - 1.0) * 1000.0);
         let before = at.round() as u16;
         let after = ((SLIDES as f32 - 1.0) * 1000.0 - at).round() as u16;
-        let light = self.light();
         let pill = row![
             Space::new().width(Length::FillPortion(before.max(1))),
             container(Space::new())
                 .width(Length::FillPortion(1000))
                 .height(Length::Fill)
-                .style(style::tile(style::notch_raised(light), 999.0)),
+                .style(style::tile(self.raised(), 999.0)),
             Space::new().width(Length::FillPortion(after.max(1))),
         ];
         let tabs = container(iced::widget::stack![pill, tabs].height(28))
             .padding(3)
-            .style(style::tile(style::notch_surface(light), 999.0));
+            .style(style::tile(self.surface(), 999.0));
         let slide = match self.slides.slide {
             NOW => self.now_slide(),
             MUSIC => self.music_slide(),
@@ -461,7 +460,7 @@ impl Island {
                 .color(t.muted_foreground)
                 .into()
         };
-        let surface = style::notch_surface(self.light());
+        let surface = self.surface();
         let clock = container(left)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -488,42 +487,43 @@ impl Island {
             )
             .width(Length::Fill)
             .padding(14)
-            .style(style::tile(style::notch_surface(self.light()), TILE_RADIUS))
+            .style(style::tile(self.surface(), TILE_RADIUS))
             .into()
         })
     }
 
     fn controls_slide(&self) -> Element<'_, Message> {
         let mut t = self.tokens();
-        t.secondary = style::notch_surface(self.light());
-        let tile = |icon: Icon, label: String, on: bool, message: Message| {
-            let glyph: Element<'_, Message> = if self.icons_ready {
-                text(icon.codepoint().to_string())
-                    .font(icons::FONT)
-                    .size(18)
-                    .into()
-            } else {
-                Space::new().height(18).into()
-            };
-            let tile = button(
-                column![glyph, text(label).size(11).wrapping(text::Wrapping::None)]
-                    .spacing(6)
-                    .align_x(Alignment::Center)
-                    .width(Length::Fill),
-            )
-            .padding([12, 4])
-            .width(Length::Fill)
-            .style(style::btn_calm(
-                t,
-                if on {
-                    Variant::Primary
+        t.secondary = self.surface();
+        let tile_at =
+            |icon: Icon, label: String, on: bool, message: Message, scale: Option<f32>| {
+                let glyph: Element<'_, Message> = if self.icons_ready {
+                    super::icon_glyph(icon, 18.0, scale)
                 } else {
-                    Variant::Secondary
-                },
-                TILE_RADIUS,
-            ))
-            .on_press(message);
-            self.glow(tile, TILE_RADIUS)
+                    Space::new().height(18).into()
+                };
+                let tile = button(
+                    column![glyph, text(label).size(11).wrapping(text::Wrapping::None)]
+                        .spacing(6)
+                        .align_x(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .padding([12, 4])
+                .width(Length::Fill)
+                .style(style::btn_calm(
+                    t,
+                    if on {
+                        Variant::Primary
+                    } else {
+                        Variant::Secondary
+                    },
+                    TILE_RADIUS,
+                ))
+                .on_press(message);
+                self.glow(tile, TILE_RADIUS)
+            };
+        let tile = |icon: Icon, label: String, on: bool, message: Message| {
+            tile_at(icon, label, on, message, None)
         };
         let focusing = self
             .companion
@@ -562,7 +562,14 @@ impl Island {
         } else {
             (Icon::Sun, "Light")
         };
-        let theme = tile(theme_icon, theme_label.into(), false, Message::Theme);
+        // The sun and moon shrink and swap halfway through the crossfade, then grow back.
+        let theme = tile_at(
+            theme_icon,
+            theme_label.into(),
+            false,
+            Message::Theme,
+            Some(self.theme_pop()),
+        );
         let settings = tile(
             Icon::SlidersHorizontal,
             "Settings".into(),

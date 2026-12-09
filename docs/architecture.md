@@ -755,3 +755,33 @@ The Music slide and the chat's media card now look and move like a phone's now-p
 reference. Browsers and Spotify supply the image bytes. If an app instead hands Windows a
 web URL, opening that reference could fetch it. This has not been seen, and bloop
 cannot tell the two apart.
+### Theme crossfade (2026-12-09)
+
+Switching between light and dark used to swap every colour in one frame. Now the drawn
+theme is a spring, `Island::theme_mix`, in percent (0 dark, 100 light). It is critically
+damped with stiffness 300: the colours are 95 % of the way after about 0.27 s, the
+spring snaps to rest at about 0.43 s, and it can reverse mid-way.
+- **Lazy target.** `Island::update` wraps the real handler and then calls `sync_theme`,
+  which points the spring at the chosen theme. Every way the theme changes is covered:
+  the toggle, Settings, setup, and a "Follow Windows" change picked up from the OS. No
+  call site has to remember to start the fade. The saved theme at startup (`Loaded`)
+  snaps, so launching never fades.
+- **Frames only while it moves.** `moving()` includes the crossfade, so it uses the
+  notch's redraw-synced frames and stops when the spring snaps. Reduce motion jumps
+  straight to the end without asking for a frame.
+- **Colours blend, booleans flip halfway.** `Tokens::lerp` blends every token, and the
+  ends return the exact `Tokens::new` values. `tokens()`, the notch fill, `surface()`,
+  `raised()`, the light theme's outline (its alpha fades), the glow tint, the accent
+  swatches and the iced palette all use the blend, so the Settings window fades too.
+  `light()` is now "the drawn theme is at least half light". It is used for glyphs and
+  the base iced palette. `light_target()` is the chosen theme, used by the toggle and the
+  setup preview. `style::chip` and `chip_select` take a fill colour instead of a flag.
+- **Toggle micro-animation.** Iced text can't rotate. Instead the sun or moon glyph
+  shrinks to 45 % halfway through the fade, swaps there, and grows back. It sits in a
+  fixed box, at rest too, so the button doesn't move (`icon_glyph`). This happens in
+  the header button and in the Controls tile. The toggle already made Bloop smile
+  (`Mood::Happy`, whose eyes ignore a blink). A change from Settings or from Windows now
+  makes him blink.
+- **Limitation.** "Follow Windows" still reads the OS theme only when the panel opens. It
+  doesn't listen for `WM_SETTINGCHANGE`. When the OS theme has changed, the panel now
+  fades to it as it opens instead of snapping.

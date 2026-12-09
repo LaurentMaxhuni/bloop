@@ -1328,3 +1328,25 @@ Not checked:
   rounded images, and other DPI scales.
 - Not checked: a Linux build (no Linux C toolchain here; CI covers it), and an app that
   gives Windows a web URL for its art (see architecture.md).
+## Theme crossfade (2026-12-09)
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
+- Unit tests:
+  - `style::tests::lerp_ends_are_the_themes`: the blend's ends equal `Tokens::new`,
+    and the middle lies between them.
+  - `theme_switch_crossfades_and_settles`: no frames at rest. The toggle asks for frames
+    and blends steadily, 95 % of the way in 13–19 frames at 60 Hz and settled within 30,
+    passing through mid values. The
+    glyph dips halfway and `light()` flips there. It settles on exactly the light tokens,
+    notch fill, surface and raised fill, with no more frames, then fades back to dark.
+  - `theme_switch_can_reverse_mid_way`.
+  - `reduce_motion_snaps_the_theme`: the switch is immediate and asks for no frames.
+  - `following_windows_blends_its_switch`: an OS theme change under "Follow Windows"
+    blends over frames instead of snapping.
+  - `the_saved_theme_loads_without_a_crossfade`.
+- Not seen on screen. bloop was not launched, because the user's installed copy was
+  running and they were using the desktop. The look of the crossfade, the sun/moon
+  shrink and swap, the blink, and the Settings window fading have not been checked by
+  eye. The theme glyph's fixed box (16 or 18 px wide, line height 1.3) was not compared
+  with the icon font's advance. The box is used at rest too, so nothing shifts during a
+  fade, but the theme button could be a pixel wider or narrower than its neighbours.

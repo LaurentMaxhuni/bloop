@@ -32,7 +32,7 @@ use bloop::{
     diagnose,
     launch::{Launch, Startup, startup},
     model::{self, Chat, MAX_PROMPT, MAX_TURNS, Turn},
-    motion::{self, Feel, SizeSpring},
+    motion::{self, Feel, SizeSpring, Spring},
     onboarding::{self as setup, Choice, Detection, Onboarding},
     provider::{self, ChatGptModel, StreamEvent},
     secrets::{self, KeySource},
@@ -468,7 +468,16 @@ pub struct Island {
     chatgpt_models: Vec<ChatGptModel>,
     /// Windows' app theme, used when the theme follows the system.
     system_light: bool,
+    /// The drawn theme in percent, 0 dark to 100 light. It springs toward the chosen theme
+    /// so colours crossfade on a switch (see [`Island::theme_blend`]).
+    theme_mix: Spring,
 }
+
+/// Stiffness of the theme crossfade: critically damped, it is 95 % there after about
+/// 0.27 s and settles in about 0.43 s.
+const THEME_STIFFNESS: f32 = 300.0;
+/// How small the theme toggle's glyph gets halfway through a switch, where sun and moon swap.
+const THEME_POP: f32 = 0.45;
 
 impl Island {
     pub fn new(launch: Launch) -> (Self, Task<Message>) {
@@ -579,7 +588,9 @@ impl Island {
             chatgpt_notice: String::new(),
             chatgpt_models: Vec::new(),
             system_light: platform::light_theme_system(),
+            theme_mix: Spring::new(0.0),
         };
+        state.theme_mix = Spring::new(state.theme_goal());
         // The startup load counts as the companion's running operation (see its queue).
         state.companion.running = true;
         let companion_load = companion::load(state.db_path.clone());
@@ -601,12 +612,77 @@ impl Island {
         )
     }
 
-    pub fn light(&self) -> bool {
+    /// The theme chosen right now (Light, Dark, or Windows' when following it).
+    pub fn light_target(&self) -> bool {
         match self.config.theme {
             ThemeChoice::Light => true,
             ThemeChoice::Dark => false,
             ThemeChoice::System => self.system_light,
         }
+    }
+
+    /// Whether the drawn theme is light: it flips halfway through a crossfade, for the
+    /// choices that can't blend (glyphs, the base palette).
+    pub fn light(&self) -> bool {
+        self.theme_blend() >= 0.5
+    }
+
+    /// How light the drawn theme is, 0 dark to 1 light; between them during a switch.
+    pub fn theme_blend(&self) -> f32 {
+        (self.theme_mix.value / 100.0).clamp(0.0, 1.0)
+    }
+
+    fn theme_goal(&self) -> f32 {
+        if self.light_target() { 100.0 } else { 0.0 }
+    }
+
+    /// The theme crossfade still has frames to draw.
+    fn theme_moving(&self) -> bool {
+        self.theme_mix.value != self.theme_mix.target || self.theme_mix.velocity != 0.0
+    }
+
+    /// Points the theme crossfade at the chosen theme after anything that could change it
+    /// (the toggle, Settings, setup, Windows' own switch). Reduce motion jumps there.
+    fn sync_theme(&mut self) {
+        let goal = self.theme_goal();
+        if self.reduce_motion() {
+            if self.theme_mix.value != goal || self.theme_mix.target != goal {
+                self.theme_mix = Spring::new(goal);
+            }
+            return;
+        }
+        if self.theme_mix.target != goal {
+            self.theme_mix.target = goal;
+            // Bloop blinks as the lights change.
+            if self.config.mascot && self.mood() != Mood::Sleepy {
+                self.blink_until = Some(Instant::now() + Duration::from_millis(140));
+            }
+        }
+    }
+
+    /// The notch's inset surface (tabs, tiles, chips), blended with the theme.
+    fn surface(&self) -> iced::Color {
+        style::blend(
+            style::notch_surface(false),
+            style::notch_surface(true),
+            self.theme_blend(),
+        )
+    }
+
+    /// The raised fill behind the selected tab, blended with the theme.
+    fn raised(&self) -> iced::Color {
+        style::blend(
+            style::notch_raised(false),
+            style::notch_raised(true),
+            self.theme_blend(),
+        )
+    }
+
+    /// Scale of the theme toggle's glyph: 1 at rest, dipping to [`THEME_POP`] halfway
+    /// through a switch, where the sun and moon swap.
+    fn theme_pop(&self) -> f32 {
+        let p = self.theme_blend();
+        1.0 - (1.0 - THEME_POP) * 4.0 * p * (1.0 - p)
     }
     pub fn title(&self, id: window::Id) -> String {
         #[cfg(target_os = "linux")]
@@ -637,8 +713,14 @@ impl Island {
         )
     }
 
+    /// The theme's colours, crossfading while the theme switches.
     pub fn tokens(&self) -> Tokens {
-        Tokens::with_accent(self.light(), self.config.accent)
+        let accent = self.config.accent;
+        Tokens::lerp(
+            Tokens::with_accent(false, accent),
+            Tokens::with_accent(true, accent),
+            self.theme_blend(),
+        )
     }
 
     /// What the mascot should be feeling right now.
@@ -892,6 +974,12 @@ impl Island {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.sync_theme();
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         if self.quitting
             && !matches!(
                 message,
@@ -982,6 +1070,8 @@ impl Island {
                     Ok(loaded) => {
                         self.config = loaded.config.clone();
                         self.draft_config = loaded.config;
+                        // The saved theme shows at once; only a switch crossfades.
+                        self.theme_mix = Spring::new(self.theme_goal());
                         if let Some(warning) = loaded.warning {
                             self.chats_notice = warning;
                         }
@@ -1189,12 +1279,14 @@ impl Island {
                 if self.reduce_motion() {
                     self.slides.snap();
                     self.music.snap();
+                    self.theme_mix.snap();
                 } else {
                     self.slides.step(dt);
                     self.music.step(dt);
+                    self.theme_mix.step(THEME_STIFFNESS, motion::CRITICAL, dt);
                 }
                 if !self.animating() {
-                    if !self.slides.moving() && !self.music.moving() {
+                    if !self.slides.moving() && !self.music.moving() && !self.theme_moving() {
                         self.last_frame = None;
                     }
                     return Task::none();
@@ -1548,7 +1640,7 @@ impl Island {
                 if self.loading {
                     return Task::none();
                 }
-                self.config.theme = if self.light() {
+                self.config.theme = if self.light_target() {
                     ThemeChoice::Dark
                 } else {
                     ThemeChoice::Light
@@ -2481,9 +2573,9 @@ impl Island {
     }
 
     /// Something drawn needs redraw-synced frames: the notch itself, the slides' tabs or
-    /// the Music controls' springs.
+    /// the Music controls' springs or a theme crossfade.
     fn moving(&self) -> bool {
-        self.animating() || self.slides.moving() || self.music.moving()
+        self.animating() || self.slides.moving() || self.music.moving() || self.theme_moving()
     }
 
     fn reduce_motion(&self) -> bool {
@@ -2792,15 +2884,22 @@ impl Island {
         variant: Variant,
         message: Option<Message>,
     ) -> Element<'a, Message> {
+        self.icon_action_scaled(icon, word, tip, variant, message, None)
+    }
+
+    /// [`Island::icon_action`] with the glyph drawn at `scale` inside a fixed box.
+    fn icon_action_scaled<'a>(
+        &self,
+        icon: Icon,
+        word: &'a str,
+        tip: &'a str,
+        variant: Variant,
+        message: Option<Message>,
+        scale: Option<f32>,
+    ) -> Element<'a, Message> {
         let t = self.tokens();
         let (label, padding): (Element<'a, Message>, [u16; 2]) = if self.icons_ready {
-            (
-                text(icon.codepoint().to_string())
-                    .font(icons::FONT)
-                    .size(16)
-                    .into(),
-                [7, 9],
-            )
+            (icon_glyph(icon, 16.0, scale), [7, 9])
         } else {
             (text(word).size(13).font(MEDIUM).into(), [7, 12])
         };
@@ -2823,7 +2922,8 @@ impl Island {
         content: impl Into<Element<'a, Message>>,
         radius: f32,
     ) -> Element<'a, Message> {
-        glow::glow(content, radius, self.light(), !self.reduce_motion())
+        let tint = style::blend(iced::Color::WHITE, iced::Color::BLACK, self.theme_blend());
+        glow::glow(content, radius, tint, !self.reduce_motion())
     }
 
     /// `content` with `tip` shown below it after a moment's hover.
@@ -2885,13 +2985,13 @@ impl Island {
         self.notch_view()
     }
 
-    /// The notch's own fill: black like the bezel in dark mode.
+    /// The notch's own fill: black like the bezel in dark mode, blended with the theme.
     fn notch_fill(&self) -> iced::Color {
-        if self.light() {
-            self.tokens().background
-        } else {
-            iced::Color::from_rgb8(0, 0, 0)
-        }
+        style::blend(
+            iced::Color::from_rgb8(0, 0, 0),
+            Tokens::new(true).background,
+            self.theme_blend(),
+        )
     }
 
     fn notch_view(&self) -> Element<'_, Message> {
@@ -2930,7 +3030,12 @@ impl Island {
         // Layers over the whole fixed canvas: the notch fill, the content at its final size,
         // then a veil in the notch's own shape that fades the content in, with the light
         // theme's outline drawn last so it stays crisp.
-        let outline = self.light().then_some(t.border);
+        // The light theme's outline fades in and out with the theme.
+        let blend = self.theme_blend();
+        let outline = (blend > 0.0).then_some(iced::Color {
+            a: t.border.a * blend,
+            ..t.border
+        });
         let veil = iced::Color {
             a: 1.0 - shown,
             ..background
@@ -2970,7 +3075,14 @@ impl Island {
             (Icon::Sun, "Light", "Light mode")
         };
         let header = header
-            .push(self.icon_button(theme_icon, theme_word, theme_tip, Message::Theme))
+            .push(self.icon_action_scaled(
+                theme_icon,
+                theme_word,
+                theme_tip,
+                Variant::Ghost,
+                Some(Message::Theme),
+                Some(self.theme_pop()),
+            ))
             .push(self.icon_button(
                 Icon::SlidersHorizontal,
                 "Settings",
@@ -3279,7 +3391,7 @@ impl Island {
                     left: 12.0,
                     right: 4.0,
                 })
-                .style(style::tile(style::notch_surface(self.light()), 999.0)),
+                .style(style::tile(self.surface(), 999.0)),
         );
         let idle = self.request.is_none() && !self.loading;
         let mut footer = row![self.model_switcher(), self.context_selector()]
@@ -3334,7 +3446,7 @@ impl Island {
                 .max_width(180)
                 .clip(true)
                 .padding([5, 12])
-                .style(style::chip(t, self.light())),
+                .style(style::chip(t, self.surface())),
                 "Current model",
             );
         }
@@ -3346,7 +3458,7 @@ impl Island {
                 .text_size(12)
                 .padding([5, 12])
                 .width(156)
-                .style(style::chip_select(t, self.light()))
+                .style(style::chip_select(t, self.surface()))
                 .menu_style(style::menu(t)),
         )
         .clip(true)
@@ -3363,7 +3475,7 @@ impl Island {
             )
             .text_size(12)
             .padding([5, 12])
-            .style(style::chip_select(t, self.light()))
+            .style(style::chip_select(t, self.surface()))
             .menu_style(style::menu(t)),
             "How much of this chat is sent",
         )
@@ -3644,6 +3756,22 @@ impl Island {
 const PILL_TEXT: f32 = 12.0;
 /// A generous average advance of Segoe UI at [`PILL_TEXT`], in pixels per character.
 const PILL_CHAR: f32 = 5.6;
+
+/// An icon-font glyph `size` pixels tall. With a `scale` it is drawn at that scale inside
+/// a fixed box the size of a full glyph, at rest too, so the button around it keeps still
+/// while it shrinks and grows.
+fn icon_glyph<'a>(icon: Icon, size: f32, scale: Option<f32>) -> Element<'a, Message> {
+    let glyph = text(icon.codepoint().to_string()).font(icons::FONT);
+    let Some(scale) = scale else {
+        return glyph.size(size).into();
+    };
+    glyph
+        .size(size * scale.max(0.05))
+        .line_height(text::LineHeight::default().to_absolute(size.into()))
+        .width(size)
+        .center()
+        .into()
+}
 
 fn notch_reveal(shape: Shape, size: Size, target: Size) -> f32 {
     let fit = |now: f32, goal: f32| {
@@ -4453,6 +4581,144 @@ mod tests {
         run_frames(&mut app, Instant::now(), 120);
         assert!(!app.animating());
         assert_eq!(app.size(), app.size_for(Shape::Expanded));
+    }
+
+    /// Frames 1/60 s apart until the theme stops crossfading; returns how many it took.
+    fn frames_until_theme_settles(app: &mut Island) -> (u32, Vec<f32>) {
+        let mut at = Instant::now();
+        let mut seen = Vec::new();
+        for frame in 0..120 {
+            if !app.moving() {
+                return (frame, seen);
+            }
+            let _ = app.update(Message::Frame(at));
+            seen.push(app.theme_blend());
+            at += Duration::from_micros(16_667);
+        }
+        panic!("the theme never settled");
+    }
+
+    #[test]
+    fn theme_switch_crossfades_and_settles() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app.config.theme = ThemeChoice::Dark;
+        app.theme_mix = Spring::new(0.0);
+        let accent = app.config.accent;
+        assert!(!app.moving(), "nothing ticks at rest");
+        assert_eq!(app.tokens(), Tokens::with_accent(false, accent));
+
+        let _ = app.update(Message::Theme);
+        assert_eq!(app.config.theme, ThemeChoice::Light);
+        assert!(app.moving(), "the switch asks for frames");
+        // Nothing has been drawn yet: still dark until the first frame.
+        assert!(!app.light());
+        assert_eq!(app.tokens(), Tokens::with_accent(false, accent));
+
+        let (frames, seen) = frames_until_theme_settles(&mut app);
+        // About 0.2 to 0.5 s at 60 Hz, blending through the colours in between.
+        assert!((12..=30).contains(&frames), "settled after {frames} frames");
+        let near = seen.iter().position(|b| *b >= 0.95).unwrap() + 1;
+        assert!((13..=19).contains(&near), "95 % after {near} frames");
+        assert!(seen.windows(2).all(|w| w[1] >= w[0]), "{seen:?}");
+        let mid = seen.iter().copied().find(|b| *b > 0.3 && *b < 0.7);
+        assert!(mid.is_some(), "a frame lands mid-blend: {seen:?}");
+        // The toggle's glyph dips halfway, where the sun and moon swap.
+        app.theme_mix = Spring::new(50.0);
+        assert!(app.theme_pop() < 0.5);
+        assert!(app.light());
+        app.theme_mix = Spring::new(40.0);
+        assert!(!app.light());
+        let between = app.tokens();
+        assert_ne!(between, Tokens::with_accent(false, accent));
+        assert_ne!(between, Tokens::with_accent(true, accent));
+        assert!(app.notch_fill().r > 0.0 && app.notch_fill().r < 1.0);
+        app.theme_mix = Spring::new(100.0);
+
+        // Settled on exactly the light theme, and nothing ticks.
+        assert_eq!(app.theme_blend(), 1.0);
+        assert!(app.light());
+        assert_eq!(app.tokens(), Tokens::with_accent(true, accent));
+        assert_eq!(app.notch_fill(), Tokens::new(true).background);
+        assert_eq!(app.surface(), style::notch_surface(true));
+        assert_eq!(app.raised(), style::notch_raised(true));
+        assert_eq!(app.theme_pop(), 1.0);
+        assert!(!app.moving());
+        let _ = app.update(Message::Frame(Instant::now()));
+        assert!(app.last_frame.is_none());
+
+        // And back to dark.
+        let _ = app.update(Message::Theme);
+        assert_eq!(app.config.theme, ThemeChoice::Dark);
+        assert!(app.moving());
+        frames_until_theme_settles(&mut app);
+        assert_eq!(app.tokens(), Tokens::with_accent(false, accent));
+        assert_eq!(app.notch_fill(), iced::Color::from_rgb8(0, 0, 0));
+        assert!(!app.moving());
+    }
+
+    #[test]
+    fn theme_switch_can_reverse_mid_way() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app.config.theme = ThemeChoice::Dark;
+        app.theme_mix = Spring::new(0.0);
+        let _ = app.update(Message::Theme);
+        run_frames(&mut app, Instant::now(), 5);
+        let part = app.theme_blend();
+        assert!(part > 0.0 && part < 1.0);
+        let _ = app.update(Message::Theme);
+        assert_eq!(app.config.theme, ThemeChoice::Dark);
+        frames_until_theme_settles(&mut app);
+        assert_eq!(app.theme_blend(), 0.0);
+    }
+
+    #[test]
+    fn reduce_motion_snaps_the_theme() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::On;
+        app.config.theme = ThemeChoice::Dark;
+        app.theme_mix = Spring::new(0.0);
+        let _ = app.update(Message::Theme);
+        assert_eq!(app.theme_blend(), 1.0);
+        assert_eq!(app.tokens(), Tokens::with_accent(true, app.config.accent));
+        assert!(!app.moving(), "no frames for a snapped switch");
+    }
+
+    #[test]
+    fn following_windows_blends_its_switch() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app.config.theme = ThemeChoice::System;
+        app.system_light = false;
+        app.theme_mix = Spring::new(0.0);
+        // Windows turns light; the next message (here a blink check) picks it up.
+        app.system_light = true;
+        let _ = app.update(Message::Blink(Instant::now()));
+        assert!(app.moving());
+        assert_eq!(app.theme_blend(), 0.0);
+        let (frames, _) = frames_until_theme_settles(&mut app);
+        assert!(frames > 5, "blended, not snapped");
+        assert!(app.light());
+        assert!(!app.moving());
+    }
+
+    #[test]
+    fn the_saved_theme_loads_without_a_crossfade() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app.theme_mix = Spring::new(0.0);
+        let config = Config {
+            theme: ThemeChoice::Light,
+            reduce_motion: ReduceMotion::Off,
+            ..Config::default()
+        };
+        let _ = app.update(loaded_msg(Ok(storage::Loaded {
+            config,
+            ..Default::default()
+        })));
+        assert_eq!(app.theme_blend(), 1.0);
+        assert!(!app.moving());
     }
 
     #[test]

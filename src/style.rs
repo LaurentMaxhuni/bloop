@@ -84,6 +84,42 @@ impl Tokens {
     }
 }
 
+impl Tokens {
+    /// Every token blended from `a` (at 0) to `b` (at 1), for the theme crossfade.
+    /// The ends return `a` and `b` exactly, so a settled theme draws today's colours.
+    pub fn lerp(a: Self, b: Self, t: f32) -> Self {
+        if t <= 0.0 {
+            return a;
+        }
+        if t >= 1.0 {
+            return b;
+        }
+        Self {
+            background: mix(a.background, b.background, t),
+            foreground: mix(a.foreground, b.foreground, t),
+            muted_foreground: mix(a.muted_foreground, b.muted_foreground, t),
+            border: mix(a.border, b.border, t),
+            ring: mix(a.ring, b.ring, t),
+            primary: mix(a.primary, b.primary, t),
+            primary_foreground: mix(a.primary_foreground, b.primary_foreground, t),
+            secondary: mix(a.secondary, b.secondary, t),
+            accent: mix(a.accent, b.accent, t),
+            destructive: mix(a.destructive, b.destructive, t),
+        }
+    }
+}
+
+/// `a` blended toward `b` by `t`; `t` of 0 and 1 give `a` and `b` exactly.
+pub fn blend(a: Color, b: Color, t: f32) -> Color {
+    if t <= 0.0 {
+        a
+    } else if t >= 1.0 {
+        b
+    } else {
+        mix(a, b, t)
+    }
+}
+
 pub fn mix(a: Color, b: Color, t: f32) -> Color {
     Color::from_rgba(
         a.r + (b.r - a.r) * t,
@@ -379,11 +415,12 @@ pub fn badge(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// A filled, borderless capsule for the notch's chips (model, context).
-pub fn chip(t: Tokens, light: bool) -> impl Fn(&Theme) -> container::Style {
+/// A filled, borderless capsule for the notch's chips (model, context), on `fill`
+/// (normally the notch surface).
+pub fn chip(t: Tokens, fill: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         text_color: Some(t.muted_foreground),
-        background: Some(notch_surface(light).into()),
+        background: Some(fill.into()),
         border: Border {
             radius: 999.0.into(),
             ..Border::default()
@@ -395,16 +432,16 @@ pub fn chip(t: Tokens, light: bool) -> impl Fn(&Theme) -> container::Style {
 /// [`select`] as a filled capsule, for menus inside the notch.
 pub fn chip_select(
     t: Tokens,
-    light: bool,
+    fill: Color,
 ) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
     move |_, status| pick_list::Style {
         text_color: t.muted_foreground,
         placeholder_color: t.muted_foreground,
         handle_color: t.muted_foreground,
         background: Background::Color(if matches!(status, pick_list::Status::Hovered) {
-            mix(notch_surface(light), t.foreground, 0.06)
+            mix(fill, t.foreground, 0.06)
         } else {
-            notch_surface(light)
+            fill
         }),
         border: Border {
             radius: 999.0.into(),
@@ -437,6 +474,20 @@ pub fn separator(t: Tokens) -> impl Fn(&Theme) -> container::Style {
 mod tests {
     use super::*;
     use bloop::config::Accent;
+
+    #[test]
+    fn lerp_ends_are_the_themes() {
+        let (dark, light) = (Tokens::new(false), Tokens::new(true));
+        assert_eq!(Tokens::lerp(dark, light, 0.0), dark);
+        assert_eq!(Tokens::lerp(dark, light, 1.0), light);
+        assert_eq!(Tokens::lerp(dark, light, -0.2), dark);
+        assert_eq!(Tokens::lerp(dark, light, 1.3), light);
+        let mid = Tokens::lerp(dark, light, 0.5);
+        assert!(mid.background.r > dark.background.r && mid.background.r < light.background.r);
+        assert!(mid.foreground.r < dark.foreground.r && mid.foreground.r > light.foreground.r);
+        assert_eq!(blend(Color::BLACK, Color::WHITE, 1.0), Color::WHITE);
+        assert_eq!(blend(Color::BLACK, Color::WHITE, 0.0), Color::BLACK);
+    }
 
     #[test]
     fn accent_neutral_is_today() {
