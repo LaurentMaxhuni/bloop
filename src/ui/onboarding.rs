@@ -12,7 +12,7 @@ use bloop::{
 };
 use iced::{
     Alignment, Color, Element, Length,
-    widget::{Space, button, canvas, column, container, pick_list, row, scrollable, text, toggler},
+    widget::{Space, button, canvas, column, container, pick_list, row, scrollable, text},
 };
 
 /// Widest the setup column grows in the window, in logical pixels.
@@ -56,7 +56,7 @@ impl Island {
     pub(super) fn autostart_toggle(&self) -> Element<'_, Message> {
         let t = self.tokens();
         let mut control = column![
-            toggler(self.autostart)
+            self.switch(self.autostart)
                 .label(if cfg!(target_os = "linux") {
                     "Start on login"
                 } else {
@@ -193,13 +193,13 @@ impl Island {
                         self.icon_action(Icon::RefreshCw, "Retry", "Detect models again", Variant::Ghost, Some(Message::Detect)),
                     ]
                     .align_y(Alignment::Center),
-                    pick_list(choices.as_slice(), selected, Message::PickChoice)
+                    self.glow(pick_list(choices.as_slice(), selected, Message::PickChoice)
                         .placeholder("Pick one")
                         .padding([10, 14])
                         .text_size(15)
                         .width(Length::Fill)
                         .style(style::select(t))
-                        .menu_style(style::menu(t)),
+                        .menu_style(style::menu(t)), style::RADIUS),
                 ]
                 .spacing(12);
                 if self.draft_config.provider.is_cli() {
@@ -296,7 +296,7 @@ impl Island {
         let preview = |light: bool| {
             let p = Tokens::new(light);
             let selected = self.config.theme != ThemeChoice::System && self.light_target() == light;
-            button(
+            let button = button(
                 column![
                     container(mini_notch(
                         p.background,
@@ -316,15 +316,16 @@ impl Island {
                 .align_x(Alignment::Center),
             )
             .padding(8)
-            .width(Length::FillPortion(1))
-            .style(style::btn(
-                self.tokens(),
+            .width(Length::FillPortion(1));
+            self.pressable(
+                button,
                 if selected {
                     Variant::Secondary
                 } else {
                     Variant::Ghost
                 },
-            ))
+                style::RADIUS,
+            )
             .on_press(Message::SetLight(light))
         };
         column![

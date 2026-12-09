@@ -841,3 +841,56 @@ Some limits and side effects:
 - The copy button isn't a true crossfade: the new icon pops in and the old one is gone
   at once.
 - Code blocks' "Copied" also clears after 1.2 s. It used to stay until the next copy.
+### Micro-animations everywhere (2026-12-09)
+
+Every clickable control now moves on hover and press, not only the notch's. All of it
+is the same pattern as `ui::glow`: a small custom widget keeps its animation in the
+widget tree, eases toward a goal on each `RedrawRequested`, asks for the next redraw
+only while unsettled, and snaps when reduce motion is on. Nothing ticks at idle, and
+none of it touches the notch's `Message::Frame` loop.
+
+- **Buttons.** `Island::button` and a new `Island::pressable` return `glow::Pressable`,
+  a builder that keeps `on_press`/`on_press_maybe` chaining and becomes a glowing
+  element. The tint depends on the variant (`glow::Tint::for_variant`): filled buttons
+  (Primary, Destructive) fade toward the page background at 1.5× strength, which is what
+  the old instant hover did with `mix(primary, background)`, so a white button darkens on
+  dark and a black or accent one lightens on light; chrome fades toward the text colour;
+  Bare buttons (the mascot, swatches) only dip and shrink. A glow now reads the wrapped
+  widget's cursor: a disabled button (arrow, not hand) neither glows nor dips.
+- **Switches.** Iced's toggler draws the knob straight from its value, so no wrapper can
+  move it. `ui::switch` is a replacement with the same layout (16 px track, 8 px gap,
+  label), behaviour (a press anywhere on it flips it) and colours (taken from
+  `toggler::default`, interpolated), whose knob springs across. A switch that inherits
+  another's place in the tree (a page change) starts at its own value instead of sliding.
+- **Focus rings.** `ui::focus` wraps an input whose style keeps the resting border
+  (`style::input_calm`, `editor_calm`), asks the input whether it has focus through
+  iced's own `Focusable` operation, and draws the ring colour over the border with an
+  eased opacity. It works for `text_input` and `text_editor`.
+- **Tooltips.** Iced's tooltip overlay receives no events, so its bubble can't time
+  itself. `ui::tip` wraps the tooltip in a timer that mirrors its delay and shares an
+  opacity with the bubble through an `Rc<Cell<f32>>`; the bubble draws its own card and
+  text at that opacity (iced 0.14 has no layer opacity) and rises 4 px into place.
+- **App window pages.** `ui::page` is keyed by the page shown. A new page starts 14 px
+  low and springs up under a veil of the window background, as a draw-time transform
+  clipped to the page, so nothing re-lays out per frame.
+- **Pill swell.** The hovered compact pill springs 6 px wider and 2 px taller, through the
+  existing size spring (`Island::target_size`; `size_for` is unchanged). It swells only
+  while the pointer is inside, so it settles back as soon as the pointer leaves, before
+  the leave delay ends. Peek and Hover share a shape, so `present_at` also retargets when
+  the swell changes. `content_rect` grows with the swell and the pill's padding grows by
+  the same amount on the side that grew (both sides when centred, the inner side at a
+  screen edge), so the words don't move and every pixel of the swollen pill takes the
+  click. The region is re-cut from the drawn size as before, and the voice bubble keeps
+  its gap below the swollen pill.
+- **Selects.** The settings pick-lists (provider, model, default profile, setup's
+  choice) keep a calm `style::select` and glow like buttons; the menu still opens through
+  the glow's overlay. The dictation page's two pick-lists use iced's default style and
+  were left as they were.
+
+Left as they were, on purpose: the chat view's suggestions and greeter, the composer and
+the media controls (another branch is reworking those), though the composer's filled
+send and stop buttons go through the shared `icon_action` and so now tint toward the
+background like other filled buttons; the reply renderer's copy button
+(`rich.rs`); and the checkbox's check mark, which still flips at once (its rows glow and
+dip). The eyes don't glance toward the pointer: the notch doesn't track the cursor's
+position, and adding a cursor-move listener for it wasn't worth the events.

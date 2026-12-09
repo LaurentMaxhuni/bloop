@@ -6,12 +6,14 @@
 //! Each glow keeps its own state in the widget tree and asks for redraws only while it
 //! moves. When the pointer is elsewhere and the glow has faded, nothing ticks.
 
+use crate::style::{Tokens, Variant};
 use iced::{
     Border, Color, Element, Event, Length, Rectangle, Size, Transformation, Vector,
     advanced::{
         Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
         widget::{Operation, Tree, tree},
     },
+    widget::Button,
     window,
 };
 use std::time::Instant;
@@ -27,12 +29,62 @@ const PRESS_ALPHA: f32 = 0.06;
 /// How much a pressed button shrinks.
 const PRESS_SHRINK: f32 = 0.04;
 
-/// Wraps `content` (normally a button) with an animated hover highlight of `radius`,
-/// drawn in `tint` (black on the light theme, white on the dark one, blended between).
+/// The colour a glow fades in over its button, and how strongly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tint {
+    pub color: Color,
+    /// Multiplies the highlight's opacity: 1 for chrome, more for filled buttons, 0 for
+    /// press-only feedback (the mascot, swatches).
+    pub strength: f32,
+}
+
+impl Tint {
+    /// A press dip and shrink with no highlight.
+    pub const NONE: Tint = Tint {
+        color: Color::TRANSPARENT,
+        strength: 0.0,
+    };
+
+    /// The plain highlight: dark over a light surface, light over a dark one.
+    pub fn over(light: bool) -> Self {
+        Tint {
+            color: if light { Color::BLACK } else { Color::WHITE },
+            strength: 1.0,
+        }
+    }
+}
+
+/// How much stronger the highlight is over a filled button, matching the 12 % mix the
+/// instant hover used.
+const FILLED_STRENGTH: f32 = 1.5;
+
+impl Tint {
+    /// The tint for a button of `variant`: filled buttons (Primary, Destructive) fade
+    /// toward the page background, which darkens a white button on dark and lightens a
+    /// black or accent one on light; the others fade toward the text colour.
+    pub fn for_variant(t: Tokens, variant: Variant) -> Self {
+        match variant {
+            Variant::Primary | Variant::Destructive => Tint {
+                color: t.background,
+                strength: FILLED_STRENGTH,
+            },
+            Variant::Bare => Tint::NONE,
+            Variant::Secondary | Variant::Outline | Variant::Ghost => Tint {
+                color: Color {
+                    a: 1.0,
+                    ..t.foreground
+                },
+                strength: 1.0,
+            },
+        }
+    }
+}
+
+/// Wraps `content` (normally a button) with an animated hover highlight of `radius`.
 pub fn glow<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     radius: f32,
-    tint: Color,
+    tint: Tint,
     animate: bool,
 ) -> Element<'a, Message> {
     Element::new(Glow {
@@ -43,10 +95,56 @@ pub fn glow<'a, Message: 'a>(
     })
 }
 
+/// A button that glows once it becomes an element. Keeps `on_press` chaining, so call
+/// sites read as they did with a plain button.
+pub struct Pressable<'a, Message> {
+    button: Button<'a, Message>,
+    radius: f32,
+    tint: Tint,
+    animate: bool,
+}
+
+impl<'a, Message: Clone + 'a> Pressable<'a, Message> {
+    pub fn new(button: Button<'a, Message>, radius: f32, tint: Tint, animate: bool) -> Self {
+        Self {
+            button,
+            radius,
+            tint,
+            animate,
+        }
+    }
+
+    pub fn on_press(mut self, message: Message) -> Self {
+        self.button = self.button.on_press(message);
+        self
+    }
+
+    pub fn on_press_maybe(mut self, message: Option<Message>) -> Self {
+        self.button = self.button.on_press_maybe(message);
+        self
+    }
+
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.button = self.button.width(width);
+        self
+    }
+}
+
+impl<'a, Message: Clone + 'a> From<Pressable<'a, Message>> for Element<'a, Message> {
+    fn from(pressable: Pressable<'a, Message>) -> Self {
+        glow(
+            pressable.button,
+            pressable.radius,
+            pressable.tint,
+            pressable.animate,
+        )
+    }
+}
+
 struct Glow<'a, Message> {
     content: Element<'a, Message>,
     radius: f32,
-    tint: Color,
+    tint: Tint,
     animate: bool,
 }
 
@@ -83,6 +181,24 @@ impl State {
             (0.0, PRESS_OUT_RATE)
         };
         self.press = approach(self.press, press_goal, rate);
+    }
+
+    /// Follows the pointer: `over` is true only while it rests on an enabled button.
+    fn pointer(&mut self, event: &Event, over: bool) {
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over => {
+                self.pressed = true;
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Mouse(mouse::Event::CursorLeft) => {
+                self.pressed = false;
+            }
+            _ => {}
+        }
+        self.hovered = over && !matches!(event, Event::Mouse(mouse::Event::CursorLeft));
+        if !over {
+            self.pressed = false;
+        }
     }
 
     fn snap(&mut self) {
@@ -155,22 +271,18 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Glow<'_, Message>
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let over = cursor.is_over(layout.bounds());
+        // A disabled button shows the arrow, not the hand: no highlight and no dip.
+        let over = cursor.is_over(layout.bounds())
+            && self.content.as_widget().mouse_interaction(
+                &tree.children[0],
+                child(layout),
+                cursor,
+                viewport,
+                renderer,
+            ) == mouse::Interaction::Pointer;
         {
             let state = tree.state.downcast_mut::<State>();
-            match event {
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over => {
-                    state.pressed = true;
-                }
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                    state.pressed = false;
-                }
-                Event::Mouse(mouse::Event::CursorLeft) => {
-                    state.pressed = false;
-                }
-                _ => {}
-            }
-            state.hovered = over && !matches!(event, Event::Mouse(mouse::Event::CursorLeft));
+            state.pointer(event, over);
             if let Event::Window(window::Event::RedrawRequested(now)) = event {
                 let dt = state
                     .last
@@ -232,7 +344,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Glow<'_, Message>
                 cursor,
                 viewport,
             );
-            let alpha = HOVER_ALPHA * state.hover + PRESS_ALPHA * state.press;
+            let alpha =
+                self.tint.strength * (HOVER_ALPHA * state.hover + PRESS_ALPHA * state.press);
             if alpha > 0.001 {
                 renderer.fill_quad(
                     renderer::Quad {
@@ -245,7 +358,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Glow<'_, Message>
                     },
                     Color {
                         a: alpha,
-                        ..self.tint
+                        ..self.tint.color
                     },
                 );
             }
@@ -329,6 +442,42 @@ mod tests {
         state.advance(1.0 / 60.0);
         let up = 1.0 - state.press;
         assert!(down > up, "in {down} vs out {up}");
+    }
+
+    #[test]
+    fn a_disabled_button_neither_glows_nor_dips() {
+        let mut state = State::default();
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        // `over` is false for a disabled button even with the pointer on it.
+        state.pointer(&press, false);
+        assert!(!state.hovered && !state.pressed);
+        assert!(state.settled(), "nothing to animate, so nothing ticks");
+        state.pointer(&press, true);
+        assert!(state.hovered && state.pressed);
+        state.pointer(
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            true,
+        );
+        assert!(state.hovered && !state.pressed);
+    }
+
+    #[test]
+    fn filled_buttons_tint_toward_the_background() {
+        use crate::style::Tokens;
+        for light in [false, true] {
+            let t = Tokens::new(light);
+            let primary = Tint::for_variant(t, Variant::Primary);
+            assert_eq!(primary.color, t.background);
+            assert!(primary.strength > 1.0);
+            let ghost = Tint::for_variant(t, Variant::Ghost);
+            assert_eq!(ghost.color, t.foreground);
+            // A highlight that matches the fill would be invisible.
+            assert_ne!(primary.color, t.primary);
+        }
+        assert_eq!(
+            Tint::for_variant(Tokens::new(false), Variant::Bare).strength,
+            0.0
+        );
     }
 
     #[test]

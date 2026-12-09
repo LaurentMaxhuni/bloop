@@ -1386,3 +1386,24 @@ Not checked:
     rising, and its top edge is briefly under the reply's veil.
 - No offscreen renderer exists here: tiny-skia is only the Windows fallback. Rendering
   frames to images would need new test code, so it wasn't done.
+## Micro-animations everywhere (2026-12-09)
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass
+  (280 UI/binary tests, all library and integration tests).
+- New unit tests: a disabled button neither glows nor dips; filled buttons tint toward
+  the background; the switch knob slides and settles, snaps under reduce motion, and a
+  new switch in the same place doesn't slide; the focus ring fades in and out and the
+  focus probe sees focus; the tooltip waits out its delay, fades, and asks for frames only
+  while fading (none under reduce motion); a new page rises and settles, and snaps under
+  reduce motion; the hovered pill swells to compact + (6, 2), settles with no frames,
+  takes the click across its whole width, keeps its words in place at every notch
+  position, shrinks back when the pointer leaves (the
+  region is re-cut), swells again on return, snaps under reduce motion, and a peek never
+  swells.
+- Not seen on screen: none of it. The user's installed copy was running and the user was
+  at the desktop, so no build was launched and no pointer was simulated. Unchecked by eye:
+  the tints on light, dark and accent buttons, the knob's motion and colours, the ring
+  fade, the tooltip fade and rise, the page rise, the select glow, and the pill swell's
+  look and its region. Ghost buttons now keep muted text under an 8 % glow where the old
+  hover brightened the text on a ~12 % step, so a dark-mode Ghost hover (sidebar, "Skip
+  setup") is softer than before; that wants a look on screen.

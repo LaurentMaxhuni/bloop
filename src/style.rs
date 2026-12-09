@@ -234,6 +234,18 @@ pub fn input(t: Tokens) -> impl Fn(&Theme, text_input::Status) -> text_input::St
     }
 }
 
+/// `input` whose border stays at rest when focused: [`crate::ui`]'s focus ring fades the
+/// ring colour in over it instead.
+pub fn input_calm(t: Tokens) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |theme, status| {
+        let status = match status {
+            text_input::Status::Focused { .. } => text_input::Status::Active,
+            other => other,
+        };
+        input(t)(theme, status)
+    }
+}
+
 /// A text input without chrome, used inside the composer card.
 pub fn bare_input(t: Tokens) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |theme, status| text_input::Style {
@@ -259,16 +271,24 @@ pub fn editor(t: Tokens) -> impl Fn(&Theme, text_editor::Status) -> text_editor:
     }
 }
 
+/// `editor` whose border stays at rest when focused, for a fading focus ring.
+pub fn editor_calm(t: Tokens) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |theme, status| {
+        let status = match status {
+            text_editor::Status::Focused { .. } => text_editor::Status::Active,
+            other => other,
+        };
+        editor(t)(theme, status)
+    }
+}
+
 pub fn select(t: Tokens) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
     move |_, status| pick_list::Style {
         text_color: t.foreground,
         placeholder_color: t.muted_foreground,
         handle_color: t.muted_foreground,
-        background: Background::Color(if matches!(status, pick_list::Status::Hovered) {
-            fade(t.accent, 0.6)
-        } else {
-            Color::TRANSPARENT
-        }),
+        // The hover is a fading glow around the select (see `ui::glow`), not a jump.
+        background: Background::Color(Color::TRANSPARENT),
         border: border(
             if matches!(status, pick_list::Status::Opened { .. }) {
                 t.ring
@@ -389,6 +409,9 @@ pub fn notch_raised(light: bool) -> Color {
     hex(if light { 0xffffff } else { 0x2a2a2d })
 }
 
+/// Corner radius of [`card`].
+pub const CARD_RADIUS: f32 = 12.0;
+
 /// A shadcn card / alert surface.
 pub fn card(t: Tokens, fill: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
@@ -396,7 +419,7 @@ pub fn card(t: Tokens, fill: Color) -> impl Fn(&Theme) -> container::Style {
         border: Border {
             color: t.border,
             width: 1.0,
-            radius: 12.0.into(),
+            radius: CARD_RADIUS.into(),
         },
         ..Default::default()
     }

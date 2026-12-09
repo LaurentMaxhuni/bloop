@@ -6,14 +6,18 @@ mod chats;
 mod companion;
 mod dashboard;
 mod dictation;
+mod focus;
 mod glow;
 mod jobs;
 mod live;
 mod media;
 mod onboarding;
+mod page;
 mod rich;
 mod slides;
+mod switch;
 mod talk;
+mod tip;
 mod wake;
 
 pub use chats::ChatAction;
@@ -2505,6 +2509,7 @@ impl Island {
     /// window work: size animation, hide/show, and focus.
     fn present_at(&mut self, event: Event, now: Instant) -> Task<Message> {
         let (state_before, shape_before) = (self.presence.state(), self.presence.shape());
+        let swell_before = self.swell();
         let target = if event == Event::Shortcut {
             platform::Target::Active
         } else {
@@ -2521,6 +2526,9 @@ impl Island {
         if state == State::Open && state_before != State::Open {
             self.slides.panel = panel;
         }
+        // Peek and Hover share the pill's shape, but only the pill under the pointer swells,
+        // and it settles back as soon as the pointer leaves.
+        let swell_changed = self.swell() != swell_before;
         let mut tasks = Vec::new();
         if state == State::Open && state_before != State::Open {
             // The Now slide's weather, if it is stale.
@@ -2536,8 +2544,8 @@ impl Island {
                 controller.media(platform::MediaControl::Refresh);
             }
         }
-        if shape != shape_before {
-            if shape_before == Shape::Sliver {
+        if shape != shape_before || swell_changed {
+            if shape != shape_before && shape_before == Shape::Sliver {
                 // Coming out of the sliver: pick up resolution, scaling or taskbar changes.
                 tasks.push(self.place_window(target));
             }
@@ -2599,6 +2607,36 @@ impl Island {
         Size::new(w, h)
     }
 
+    /// Where the spring takes the notch for `shape`: [`Self::size_for`], swollen a little
+    /// while the pointer rests on the pill.
+    fn target_size(&self, shape: Shape) -> Size {
+        let size = self.size_for(shape);
+        let (w, h) = self.swell();
+        Size::new(size.width + 2.0 * w, size.height + h)
+    }
+
+    /// How far the hovered pill grows on each side and downward, or nothing.
+    fn swell(&self) -> (f32, f32) {
+        if self.presence.state() == State::Hover && self.presence.inside() {
+            (HOVER_SWELL.width / 2.0, HOVER_SWELL.height)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Extra left, right and bottom padding for the pill's content while it swells, so the
+    /// words stay put: the pill grows on both sides when centred and only inward at an
+    /// edge.
+    fn swell_padding(&self) -> (f32, f32, f32) {
+        let (side, below) = self.swell();
+        let (left, right) = match self.config.notch_position {
+            NotchPosition::Centre => (side, side),
+            NotchPosition::Left => (0.0, 2.0 * side),
+            NotchPosition::Right => (2.0 * side, 0.0),
+        };
+        (left, right, below)
+    }
+
     /// The fixed window: big enough for the open panel.
     pub fn canvas_size(&self) -> Size {
         // Always the widest panel: width changes then never resize the window, so the notch
@@ -2621,7 +2659,7 @@ impl Island {
     /// text and controls never re-flow while the notch grows. The window region (cut to
     /// the drawn outline) hides whatever is outside the notch.
     pub fn content_rect(&self) -> iced::Rectangle {
-        let size = self.size_for(self.presence.shape());
+        let size = self.target_size(self.presence.shape());
         iced::Rectangle::new(iced::Point::new(self.x_in_canvas(size.width), 0.0), size)
     }
 
@@ -2808,7 +2846,7 @@ impl Island {
         if !self.animating() {
             self.last_frame = Some(now);
         }
-        let target = self.size_for(shape);
+        let target = self.target_size(shape);
         let (w, h) = self.spring.size();
         self.growing = target.width * target.height > w * h;
         self.spring.set_target(target.width, target.height);
@@ -2924,10 +2962,29 @@ impl Island {
         self.scroll()
     }
 
-    fn button<'a>(&self, label: &'a str, variant: Variant) -> button::Button<'a, Message> {
-        button(text(label).size(13).font(MEDIUM))
-            .padding([7, 12])
-            .style(style::btn(self.tokens(), variant))
+    fn button<'a>(&self, label: &'a str, variant: Variant) -> glow::Pressable<'a, Message> {
+        self.pressable(
+            button(text(label).size(13).font(MEDIUM)).padding([7, 12]),
+            variant,
+            style::RADIUS,
+        )
+    }
+
+    /// `button` in the resting look of `variant`, with the animated hover and press of its
+    /// tint (see [`glow`]).
+    fn pressable<'a>(
+        &self,
+        button: button::Button<'a, Message>,
+        variant: Variant,
+        radius: f32,
+    ) -> glow::Pressable<'a, Message> {
+        let t = self.tokens();
+        glow::Pressable::new(
+            button.style(style::btn_calm(t, variant, radius)),
+            radius,
+            glow::Tint::for_variant(t, variant),
+            !self.reduce_motion(),
+        )
     }
 
     /// A ghost button showing `icon` with a tooltip, or `word` until the icon font loads.
@@ -2964,7 +3021,6 @@ impl Island {
         message: Option<Message>,
         scale: Option<f32>,
     ) -> Element<'a, Message> {
-        let t = self.tokens();
         let (label, padding): (Element<'a, Message>, [u16; 2]) = if self.icons_ready {
             (icon_glyph(icon, 16.0, scale), [7, 9])
         } else {
@@ -2976,11 +3032,15 @@ impl Island {
         } else {
             999.0
         };
-        let button = button(label)
-            .padding(padding)
-            .style(style::btn_calm(t, variant, radius))
+        let button = self
+            .pressable(button(label).padding(padding), variant, radius)
             .on_press_maybe(message);
-        self.tip(self.glow(button, radius), tip)
+        self.tip(button, tip)
+    }
+
+    /// An on/off switch whose knob slides (see [`switch`]).
+    fn switch<'a>(&self, on: bool) -> switch::Switch<'a, Message> {
+        switch::switch(on, !self.reduce_motion())
     }
 
     /// `content` with an animated hover highlight and press dip (see [`glow`]).
@@ -2989,7 +3049,11 @@ impl Island {
         content: impl Into<Element<'a, Message>>,
         radius: f32,
     ) -> Element<'a, Message> {
-        let tint = style::blend(iced::Color::WHITE, iced::Color::BLACK, self.theme_blend());
+        // Dark over the light theme, light over the dark one, blended while it fades.
+        let tint = glow::Tint {
+            color: style::blend(iced::Color::WHITE, iced::Color::BLACK, self.theme_blend()),
+            strength: 1.0,
+        };
         glow::glow(content, radius, tint, !self.reduce_motion())
     }
 
@@ -3000,16 +3064,18 @@ impl Island {
         tip: &'a str,
     ) -> Element<'a, Message> {
         let t = self.tokens();
-        widget::tooltip(
+        tip::tip(
             content,
-            container(text(tip).size(12))
-                .padding([4, 8])
-                .style(style::card(t, t.background)),
-            widget::tooltip::Position::Bottom,
+            tip,
+            tip::Card {
+                background: t.background,
+                border: t.border,
+                radius: style::CARD_RADIUS,
+            },
+            TOOLTIP_DELAY,
+            TOOLTIP_GAP,
+            !self.reduce_motion(),
         )
-        .gap(TOOLTIP_GAP)
-        .delay(TOOLTIP_DELAY)
-        .into()
     }
 
     fn input<'a>(
@@ -3017,12 +3083,18 @@ impl Island {
         placeholder: &'a str,
         value: &'a str,
         on_input: fn(String) -> Message,
-    ) -> text_input::TextInput<'a, Message> {
-        text_input(placeholder, value)
-            .on_input(on_input)
-            .padding([8, 12])
-            .size(14)
-            .style(style::input(self.tokens()))
+    ) -> focus::RingInput<'a, Message> {
+        let t = self.tokens();
+        focus::RingInput::new(
+            text_input(placeholder, value)
+                .on_input(on_input)
+                .padding([8, 12])
+                .size(14)
+                .style(style::input_calm(t)),
+            t.ring,
+            style::RADIUS,
+            !self.reduce_motion(),
+        )
     }
 
     fn status_line(&self) -> &'static str {
@@ -3122,9 +3194,8 @@ impl Island {
     fn panel_content(&self) -> Element<'_, Message> {
         let t = self.tokens();
         let status = self.presence.message().unwrap_or(self.status_line());
-        let poke = button(self.mascot(36.0))
-            .padding(0)
-            .style(style::btn(t, Variant::Bare))
+        let poke = self
+            .pressable(button(self.mascot(36.0)).padding(0), Variant::Bare, 0.0)
             .on_press(Message::PokeMascot);
         let header = row![
             poke,
@@ -3183,15 +3254,18 @@ impl Island {
     /// wrapping past the pill's bottom.
     fn pill_content(&self) -> Element<'_, Message> {
         let t = self.tokens();
+        // The hovered pill is laid out at its swollen size so all of it takes the click;
+        // the extra padding keeps the words where they were.
+        let (left, right, below) = self.swell_padding();
         if let Some(live) = self.live_pill() {
             return button(live)
                 .on_press(Message::OpenClick)
                 .style(style::btn(t, Variant::Bare))
                 .padding(Padding {
                     top: 3.0,
-                    bottom: 7.0,
-                    left: COMPACT_SHOULDER + 10.0,
-                    right: COMPACT_SHOULDER + 16.0,
+                    bottom: 7.0 + below,
+                    left: COMPACT_SHOULDER + 10.0 + left,
+                    right: COMPACT_SHOULDER + 16.0 + right,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -3225,9 +3299,9 @@ impl Island {
             .style(style::btn(t, Variant::Bare))
             .padding(Padding {
                 top: 5.0,
-                bottom: 9.0,
-                left: COMPACT_SHOULDER + 10.0,
-                right: COMPACT_SHOULDER + 18.0,
+                bottom: 9.0 + below,
+                left: COMPACT_SHOULDER + 10.0 + left,
+                right: COMPACT_SHOULDER + 18.0 + right,
             })
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3754,16 +3828,19 @@ impl Island {
         let t = self.tokens();
         let mut fields = column![field(
             "Provider",
-            pick_list(
-                Provider::ALL,
-                Some(self.draft_config.provider),
-                Message::Provider,
-            )
-            .padding([10, 14])
-            .text_size(15)
-            .width(Length::Fill)
-            .style(style::select(t))
-            .menu_style(style::menu(t)),
+            self.glow(
+                pick_list(
+                    Provider::ALL,
+                    Some(self.draft_config.provider),
+                    Message::Provider,
+                )
+                .padding([10, 14])
+                .text_size(15)
+                .width(Length::Fill)
+                .style(style::select(t))
+                .menu_style(style::menu(t)),
+                style::RADIUS
+            ),
         ),]
         .spacing(16);
         if self.draft_config.provider == Provider::ChatGpt {
@@ -3882,12 +3959,15 @@ impl Island {
             fields = fields.push(field(
                 "Model",
                 row![
-                    pick_list(models, selected, |model| Message::Model(model.slug))
-                        .padding([10, 14])
-                        .text_size(15)
-                        .width(Length::Fill)
-                        .style(style::select(t))
-                        .menu_style(style::menu(t)),
+                    self.glow(
+                        pick_list(models, selected, |model| Message::Model(model.slug))
+                            .padding([10, 14])
+                            .text_size(15)
+                            .width(Length::Fill)
+                            .style(style::select(t))
+                            .menu_style(style::menu(t)),
+                        style::RADIUS
+                    ),
                     self.icon_action(
                         Icon::RefreshCw,
                         "Refresh models",
@@ -4043,6 +4123,10 @@ fn place(rect: iced::Rectangle, inner: Element<'_, Message>) -> Element<'_, Mess
         .height(Length::Fill)
         .into()
 }
+
+/// How much the compact pill grows while the pointer rests on it: wider and a touch taller,
+/// like a key that rises to meet the finger.
+const HOVER_SWELL: Size = Size::new(6.0, 2.0);
 
 /// How long the pointer rests on a control before its tooltip shows. Iced redraws once
 /// when the time is up, so waiting costs nothing while idle.
@@ -5142,6 +5226,82 @@ mod tests {
             canvas,
             Size::new(600.0 + OVERSHOOT_ROOM, 580.0 + OVERSHOOT_ROOM)
         );
+    }
+
+    #[test]
+    fn the_hovered_pill_swells_and_settles_back_when_the_pointer_leaves() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        let compact = app.size_for(Shape::Compact);
+        let swollen = Size::new(
+            compact.width + HOVER_SWELL.width,
+            compact.height + HOVER_SWELL.height,
+        );
+        hover(&mut app);
+        let target = Size::new(app.spring.w.target, app.spring.h.target);
+        assert_eq!(target, swollen);
+        let at = run_frames(&mut app, Instant::now(), 120);
+        assert!(!app.animating(), "nothing ticks once swollen");
+        assert_eq!(app.size(), swollen);
+        let region = app.region;
+        // All of the swollen pill takes the click.
+        assert_eq!(app.content_rect().size(), swollen);
+
+        // Leaving: the pill is still Hover for a moment, but shrinks back at once.
+        let _ = app.present_at(Event::CursorLeft, at);
+        assert_eq!(app.presence.state(), State::Hover);
+        let target = Size::new(app.spring.w.target, app.spring.h.target);
+        assert_eq!(target, compact);
+        assert!(app.animating());
+        run_frames(&mut app, at, 120);
+        assert!(!app.animating());
+        assert_eq!(app.size(), compact);
+        assert_ne!(app.region, region, "the window region was re-cut");
+
+        // Coming back during the grace period swells it again.
+        let _ = app.present(Event::CursorEntered);
+        assert_eq!(app.spring.w.target, swollen.width);
+    }
+
+    #[test]
+    fn the_pills_words_stay_put_as_it_swells_at_every_position() {
+        for position in [
+            NotchPosition::Centre,
+            NotchPosition::Left,
+            NotchPosition::Right,
+        ] {
+            let mut app = ready();
+            app.config.notch_position = position;
+            hover(&mut app);
+            assert_ne!(app.swell(), (0.0, 0.0));
+            // Where the content sits in the unswollen pill...
+            let compact = app.size_for(Shape::Compact).width;
+            let x = app.x_in_canvas(compact);
+            // ...is where the swollen pill's padding puts it.
+            let (left, right, _) = app.swell_padding();
+            let rect = app.content_rect();
+            assert_eq!(
+                (rect.x + left, rect.x + rect.width - right),
+                (x, x + compact),
+                "{position:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_swell_snaps_with_reduce_motion_and_skips_peeks() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::On;
+        hover(&mut app);
+        let compact = app.size_for(Shape::Compact);
+        assert_eq!(app.size().width, compact.width + HOVER_SWELL.width);
+        assert!(!app.animating());
+
+        let mut app = ready();
+        let _ = app.update(Message::PeekTest);
+        let _ = app.present(Event::CursorEntered);
+        assert_eq!(app.presence.state(), State::Peek);
+        assert_eq!(app.spring.w.target, compact.width, "a peek doesn't swell");
     }
 
     #[test]

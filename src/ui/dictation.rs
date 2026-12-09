@@ -7,7 +7,7 @@ use crate::{icons::Icon, platform, presence::Event, style::Variant};
 use bloop::dictation::{self, Model};
 use iced::{
     Alignment, Element, Length, Task,
-    widget::{self, column, pick_list, row, text, toggler},
+    widget::{self, column, pick_list, row, text},
 };
 use std::sync::{Arc, Mutex};
 
@@ -522,7 +522,7 @@ impl Island {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
-                toggler(self.config.dictation_hold)
+                self.switch(self.config.dictation_hold)
                     .label("Hold the shortcut while speaking (off: tap to start, tap to stop)")
                     .text_size(14)
                     .on_toggle(|on| Message::Dictation(Action::SetHold(on))),
@@ -533,7 +533,7 @@ impl Island {
         page = page.push(field(
             "Hey bloop",
             column![
-                toggler(self.config.wake_word)
+                self.switch(self.config.wake_word)
                     .label("Listen for \"Hey bloop\"")
                     .text_size(14)
                     .on_toggle(|on| Message::Wake(super::wake::Action::Toggle(on))),

@@ -98,6 +98,11 @@ impl Presence {
         }
     }
 
+    /// Whether the pointer is over the notch.
+    pub fn inside(&self) -> bool {
+        self.inside
+    }
+
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
     }
