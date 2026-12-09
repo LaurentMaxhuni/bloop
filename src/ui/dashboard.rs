@@ -999,14 +999,17 @@ impl Island {
             let selected = options.iter().find(|o| o.id == default).cloned();
             section = section.push(field(
                 "New chats start on",
-                pick_list(options, selected, |option| {
-                    Message::SetDefaultProfile(option.id)
-                })
-                .text_size(14)
-                .padding([8, 12])
-                .width(Length::Fill)
-                .style(style::select(t))
-                .menu_style(style::menu(t)),
+                self.glow(
+                    pick_list(options, selected, |option| {
+                        Message::SetDefaultProfile(option.id)
+                    })
+                    .text_size(14)
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(style::select(t))
+                    .menu_style(style::menu(t)),
+                    style::RADIUS,
+                ),
             ));
         }
         section.push(field("Profiles", list.push(add))).into()

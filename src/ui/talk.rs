@@ -358,7 +358,7 @@ impl Island {
         let rect = self.notch_rect();
         let centre = rect.x + rect.width / 2.0;
         // Just under the notch as it is now (a sliver after a wake, a pill while busy).
-        let top = self.size_for(self.presence.shape()).height + GAP;
+        let top = self.target_size(self.presence.shape()).height + GAP;
         let outline = outlines(size);
         window::run(notch, platform::window_origin).then(move |origin| {
             let outline = outline.clone();

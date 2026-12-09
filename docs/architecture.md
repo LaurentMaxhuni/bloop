@@ -746,11 +746,19 @@ none of it touches the notch's `Message::Frame` loop.
   while the pointer is inside, so it settles back as soon as the pointer leaves, before
   the leave delay ends. Peek and Hover share a shape, so `present_at` also retargets when
   the swell changes. `content_rect` grows with the swell and the pill's padding grows by
-  the same amount, so the words don't move and every pixel of the swollen pill takes the
-  click. The region is re-cut from the drawn size as before.
+  the same amount on the side that grew (both sides when centred, the inner side at a
+  screen edge), so the words don't move and every pixel of the swollen pill takes the
+  click. The region is re-cut from the drawn size as before, and the voice bubble keeps
+  its gap below the swollen pill.
+- **Selects.** The settings pick-lists (provider, model, default profile, setup's
+  choice) keep a calm `style::select` and glow like buttons; the menu still opens through
+  the glow's overlay. The dictation page's two pick-lists use iced's default style and
+  were left as they were.
 
 Left as they were, on purpose: the chat view's suggestions and greeter, the composer and
-the media controls (another branch is reworking those); the reply renderer's copy button
+the media controls (another branch is reworking those), though the composer's filled
+send and stop buttons go through the shared `icon_action` and so now tint toward the
+background like other filled buttons; the reply renderer's copy button
 (`rich.rs`); and the checkbox's check mark, which still flips at once (its rows glow and
 dip). The eyes don't glance toward the pointer: the notch doesn't track the cursor's
 position, and adding a cursor-move listener for it wasn't worth the events.

@@ -193,13 +193,13 @@ impl Island {
                         self.icon_action(Icon::RefreshCw, "Retry", "Detect models again", Variant::Ghost, Some(Message::Detect)),
                     ]
                     .align_y(Alignment::Center),
-                    pick_list(choices.as_slice(), selected, Message::PickChoice)
+                    self.glow(pick_list(choices.as_slice(), selected, Message::PickChoice)
                         .placeholder("Pick one")
                         .padding([10, 14])
                         .text_size(15)
                         .width(Length::Fill)
                         .style(style::select(t))
-                        .menu_style(style::menu(t)),
+                        .menu_style(style::menu(t)), style::RADIUS),
                 ]
                 .spacing(12);
                 if self.draft_config.provider.is_cli() {

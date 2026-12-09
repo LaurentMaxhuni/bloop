@@ -251,11 +251,8 @@ pub fn select(t: Tokens) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Sty
         text_color: t.foreground,
         placeholder_color: t.muted_foreground,
         handle_color: t.muted_foreground,
-        background: Background::Color(if matches!(status, pick_list::Status::Hovered) {
-            fade(t.accent, 0.6)
-        } else {
-            Color::TRANSPARENT
-        }),
+        // The hover is a fading glow around the select (see `ui::glow`), not a jump.
+        background: Background::Color(Color::TRANSPARENT),
         border: border(
             if matches!(status, pick_list::Status::Opened { .. }) {
                 t.ring

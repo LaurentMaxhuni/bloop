@@ -2454,6 +2454,19 @@ impl Island {
         }
     }
 
+    /// Extra left, right and bottom padding for the pill's content while it swells, so the
+    /// words stay put: the pill grows on both sides when centred and only inward at an
+    /// edge.
+    fn swell_padding(&self) -> (f32, f32, f32) {
+        let (side, below) = self.swell();
+        let (left, right) = match self.config.notch_position {
+            NotchPosition::Centre => (side, side),
+            NotchPosition::Left => (0.0, 2.0 * side),
+            NotchPosition::Right => (2.0 * side, 0.0),
+        };
+        (left, right, below)
+    }
+
     /// The fixed window: big enough for the open panel.
     pub fn canvas_size(&self) -> Size {
         // Always the widest panel: width changes then never resize the window, so the notch
@@ -3049,7 +3062,7 @@ impl Island {
         let t = self.tokens();
         // The hovered pill is laid out at its swollen size so all of it takes the click;
         // the extra padding keeps the words where they were.
-        let (side, below) = self.swell();
+        let (left, right, below) = self.swell_padding();
         if let Some(live) = self.live_pill() {
             return button(live)
                 .on_press(Message::OpenClick)
@@ -3057,8 +3070,8 @@ impl Island {
                 .padding(Padding {
                     top: 3.0,
                     bottom: 7.0 + below,
-                    left: COMPACT_SHOULDER + 10.0 + side,
-                    right: COMPACT_SHOULDER + 16.0 + side,
+                    left: COMPACT_SHOULDER + 10.0 + left,
+                    right: COMPACT_SHOULDER + 16.0 + right,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -3093,8 +3106,8 @@ impl Island {
             .padding(Padding {
                 top: 5.0,
                 bottom: 9.0 + below,
-                left: COMPACT_SHOULDER + 10.0 + side,
-                right: COMPACT_SHOULDER + 18.0 + side,
+                left: COMPACT_SHOULDER + 10.0 + left,
+                right: COMPACT_SHOULDER + 18.0 + right,
             })
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3536,16 +3549,19 @@ impl Island {
         let t = self.tokens();
         let mut fields = column![field(
             "Provider",
-            pick_list(
-                Provider::ALL,
-                Some(self.draft_config.provider),
-                Message::Provider,
-            )
-            .padding([10, 14])
-            .text_size(15)
-            .width(Length::Fill)
-            .style(style::select(t))
-            .menu_style(style::menu(t)),
+            self.glow(
+                pick_list(
+                    Provider::ALL,
+                    Some(self.draft_config.provider),
+                    Message::Provider,
+                )
+                .padding([10, 14])
+                .text_size(15)
+                .width(Length::Fill)
+                .style(style::select(t))
+                .menu_style(style::menu(t)),
+                style::RADIUS
+            ),
         ),]
         .spacing(16);
         if self.draft_config.provider == Provider::ChatGpt {
@@ -3664,12 +3680,15 @@ impl Island {
             fields = fields.push(field(
                 "Model",
                 row![
-                    pick_list(models, selected, |model| Message::Model(model.slug))
-                        .padding([10, 14])
-                        .text_size(15)
-                        .width(Length::Fill)
-                        .style(style::select(t))
-                        .menu_style(style::menu(t)),
+                    self.glow(
+                        pick_list(models, selected, |model| Message::Model(model.slug))
+                            .padding([10, 14])
+                            .text_size(15)
+                            .width(Length::Fill)
+                            .style(style::select(t))
+                            .menu_style(style::menu(t)),
+                        style::RADIUS
+                    ),
                     self.icon_action(
                         Icon::RefreshCw,
                         "Refresh models",
@@ -4556,6 +4575,31 @@ mod tests {
         // Coming back during the grace period swells it again.
         let _ = app.present(Event::CursorEntered);
         assert_eq!(app.spring.w.target, swollen.width);
+    }
+
+    #[test]
+    fn the_pills_words_stay_put_as_it_swells_at_every_position() {
+        for position in [
+            NotchPosition::Centre,
+            NotchPosition::Left,
+            NotchPosition::Right,
+        ] {
+            let mut app = ready();
+            app.config.notch_position = position;
+            hover(&mut app);
+            assert_ne!(app.swell(), (0.0, 0.0));
+            // Where the content sits in the unswollen pill...
+            let compact = app.size_for(Shape::Compact).width;
+            let x = app.x_in_canvas(compact);
+            // ...is where the swollen pill's padding puts it.
+            let (left, right, _) = app.swell_padding();
+            let rect = app.content_rect();
+            assert_eq!(
+                (rect.x + left, rect.x + rect.width - right),
+                (x, x + compact),
+                "{position:?}"
+            );
+        }
     }
 
     #[test]
