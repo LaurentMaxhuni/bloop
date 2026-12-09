@@ -1350,3 +1350,39 @@ Not checked:
   eye. The theme glyph's fixed box (16 or 18 px wide, line height 1.3) was not compared
   with the icon font's advance. The box is used at rest too, so nothing shifts during a
   fade, but the theme button could be a pixel wider or narrower than its neighbours.
+## Chat micro-animations (2026-12-09)
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
+- `ui::chat_motion` unit tests check that each effect settles:
+  - the send button overshoots in and leaves without bouncing back;
+  - the Stop pop settles, and the same state again doesn't pop;
+  - the bubble rise, the composer ghost, the reply start and the copy pop;
+  - the shake peaks at 4 to 9 px, swings both ways and stops;
+  - the dots peak one after another;
+  - snapping ends every effect.
+- `ui::appear` tests check the rest look and that scaling keeps its anchor.
+- App tests in `ui.rs` drive `update` and `Message::Frame`:
+  - the send button follows the field;
+  - the bubble rises once and doesn't replay on a view rebuild, a tick, the reply, or
+    a chat switch, and effects are keyed to their chat;
+  - Retry doesn't re-rise the bubble;
+  - the reply fades up once and more text doesn't restart it;
+  - waiting asks for no frames of its own;
+  - an error and Stop shake, but Cancel with nothing running and Quit don't;
+  - the copy check clears after its own timer and ignores a stale one;
+  - reduce motion snaps everything and asks for no frames.
+- The tests build `chat_view` in each state: waiting with dots, mid-rise with the
+  ghost, the reply starting, mid-shake, the copy check, and reduce motion. This checks
+  that the view builds, not how it looks.
+- **Not seen on screen.** bloop wasn't launched, because the installed copy was running
+  and the user was using the desktop. None of the following was checked by eye:
+  - the motion itself and the spring feel;
+  - whether the veils match the surfaces (`notch_fill` in the history, the capsule
+    colour in the composer), including in the light theme;
+  - whether the ghost text lines up with the field's own text;
+  - the layering inside the scrollable;
+  - the dots' look.
+  - With a very short reply, the actions row can appear while the reply is still
+    rising, and its top edge is briefly under the reply's veil.
+- No offscreen renderer exists here: tiny-skia is only the Windows fallback. Rendering
+  frames to images would need new test code, so it wasn't done.
