@@ -695,7 +695,9 @@ The user said the notch still did not feel like macOS and had no micro-animation
 - **Type.** The notch uses Segoe UI Variable, the closest system face to SF. It
   ships with Windows 11. Windows 10 and Linux fall back to the default sans. Iced matches
   the family name inside the font file, which is "Segoe UI Variable"; the "Segoe UI
-  Variable Text" name that Windows shows finds nothing (fixed 2026-12-28).
+  Variable Text" name that Windows shows finds nothing (fixed 2026-12-28). The engine also
+  takes the family only at an exact weight, and this one variable file is listed at 400, so
+  `style::load_weights` lists it again at 600 and 700 at startup.
 
 ### Animated hover and press (2026-12-09)
 
@@ -735,7 +737,7 @@ The Music slide and the chat's media card now look and move like a phone's now-p
   `TimelinePropertiesChanged`, along with the playback rate and whether seeking is
   allowed. The platform keeps the raw report, so an unchanged session still sends
   nothing new. Nor does a position the UI has already extrapolated to within a second
-  (`worth_reporting`), so players that repeat it every few seconds don't redraw a closed
+  (`Reporter`, `worth_reporting`), so players that repeat it every few seconds don't redraw a closed
   notch. Media reports aren't activity either: Bloop can nap while music plays. The UI anchors the reported position to its own clock and extrapolates
   while playing (`media::elapsed`). A one-second `time::every` runs only while the Music
   slide shows a playing track with a length and nothing is being dragged, and it only

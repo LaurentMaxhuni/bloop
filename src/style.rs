@@ -16,6 +16,37 @@ pub const MEDIUM: Font = Font {
     ..Font::DEFAULT
 };
 
+/// Lets the text engine use the interface font's heavier weights. Segoe UI Variable is one
+/// file listed at weight 400, and the engine takes the named family only at an exact weight,
+/// so semibold and bold would fall back to Segoe UI. Listing the same file again at those
+/// weights is enough: the engine sets the font's weight axis from the weight asked for.
+/// Call before any text is laid out. Does nothing without the font (Windows 10, Linux).
+pub fn load_weights() {
+    use iced::advanced::graphics::text::{cosmic_text::Weight, font_system};
+    let Family::Name(family) = REGULAR.family else {
+        return;
+    };
+    let Ok(mut fonts) = font_system().write() else {
+        return;
+    };
+    let db = fonts.raw().db_mut();
+    let faces: Vec<_> = db
+        .faces()
+        .filter(|face| face.families.iter().any(|(name, _)| name == family))
+        .cloned()
+        .collect();
+    let Some(regular) = faces.iter().find(|face| face.weight == Weight::NORMAL) else {
+        return;
+    };
+    for weight in [Weight::SEMIBOLD, Weight::BOLD] {
+        if !faces.iter().any(|face| face.weight == weight) {
+            let mut face = regular.clone();
+            face.weight = weight;
+            db.push_face_info(face);
+        }
+    }
+}
+
 /// Corner radius used by shadcn `rounded-md` controls.
 pub const RADIUS: f32 = 8.0;
 
@@ -506,23 +537,49 @@ mod tests {
         if !std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
             return; // Windows 10 falls back to Segoe UI.
         }
+        use iced::advanced::graphics::text::cosmic_text::{
+            Attrs, Buffer, Family as Name, Metrics, Shaping, Weight as Thickness,
+        };
+        load_weights();
+        load_weights(); // Again adds nothing.
+        // Shape real words: a family can be installed and still lose to a fallback.
         // The lock is let go before any assert, so a failure can't poison other tests.
-        let names: Vec<String> = iced::advanced::graphics::text::font_system()
-            .write()
-            .unwrap()
-            .raw()
-            .db()
-            .faces()
-            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
-            .collect();
-        for font in [REGULAR, MEDIUM] {
-            let Family::Name(wanted) = font.family else {
-                panic!("a named family");
-            };
-            assert!(
-                names.iter().any(|name| name == wanted),
-                "no installed font is called {wanted:?}"
-            );
+        let used: Vec<(u16, String)> = {
+            let mut fonts = iced::advanced::graphics::text::font_system()
+                .write()
+                .unwrap();
+            let fonts = fonts.raw();
+            let mut used = Vec::new();
+            for (font, weight) in [(REGULAR, 400), (MEDIUM, 600), (REGULAR, 700)] {
+                let Family::Name(wanted) = font.family else {
+                    panic!("a named family");
+                };
+                let attrs = Attrs::new()
+                    .family(Name::Name(wanted))
+                    .weight(Thickness(weight));
+                let mut buffer = Buffer::new(fonts, Metrics::new(14.0, 18.0));
+                buffer.set_text(fonts, "Settings", &attrs, Shaping::Advanced, None);
+                buffer.shape_until_scroll(fonts, false);
+                let ids: Vec<_> = buffer
+                    .layout_runs()
+                    .flat_map(|run| run.glyphs.iter().map(|g| g.font_id))
+                    .collect();
+                assert!(!ids.is_empty());
+                for id in ids {
+                    let face = fonts.db().face(id).unwrap();
+                    used.push((weight, face.families[0].0.clone()));
+                }
+            }
+            let listed = fonts
+                .db()
+                .faces()
+                .filter(|face| face.families[0].0 == "Segoe UI Variable")
+                .count();
+            assert_eq!(listed, 3, "regular, semibold and bold, once each");
+            used
+        };
+        for (weight, family) in used {
+            assert_eq!(family, "Segoe UI Variable", "at weight {weight}");
         }
     }
 

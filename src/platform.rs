@@ -1737,6 +1737,36 @@ fn timeline_from(
     })
 }
 
+/// Decides which of the media thread's readings go to the UI.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Reporter {
+    /// The last reading, sent or not: the same one again is never news. Right after a seek
+    /// the player often still reports where it was.
+    seen: Option<NowPlaying>,
+    /// The last reading sent.
+    sent: Option<NowPlaying>,
+    /// A seek was asked for and nothing has been sent since.
+    seeked: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Reporter {
+    /// Whether to send this reading.
+    fn take(&mut self, now: &NowPlaying) -> bool {
+        if self.seen.as_ref() == Some(now) {
+            return false;
+        }
+        self.seen = Some(now.clone());
+        if !worth_reporting(self.sent.as_ref(), now, self.seeked) {
+            return false;
+        }
+        self.seeked = false;
+        self.sent = Some(now.clone());
+        true
+    }
+}
+
 /// Whether the UI needs `now`, given the last report it got. Players repeat their position
 /// every few seconds; one the UI has already worked out for itself is left out, so a closed
 /// notch isn't redrawn for it. `exact` takes any difference (after a seek, whose outcome the
@@ -1879,9 +1909,7 @@ fn media_loop(
     let mut watched: Option<(Session, [i64; 3])> = None;
     // The current session's art, read when its details change (never on a timer).
     let mut art: Option<Art> = None;
-    let mut last: Option<NowPlaying> = None;
-    // A seek was sent and nothing has been reported since.
-    let mut seeked = false;
+    let mut reporter = Reporter::default();
     // The session `MediaControl::Pause` paused, which `Play` resumes.
     let mut paused: Option<Session> = None;
     let mut next = Some(MediaSignal::Changed);
@@ -1922,7 +1950,7 @@ fn media_loop(
                     Ok(())
                 }
                 (MediaControl::Seek(seconds), Some(s)) => {
-                    seeked = true;
+                    reporter.seeked = true;
                     seek(s, seconds)
                 }
                 _ => Ok(()),
@@ -1987,12 +2015,8 @@ fn media_loop(
             track: track.filter(|t| !t.title.is_empty()),
             volume: read_volume(),
         };
-        if worth_reporting(last.as_ref(), &now, seeked) {
-            seeked = false;
-            last = Some(now.clone());
-            if events.send(Event::Media(now)).is_err() {
-                return Ok(());
-            }
+        if reporter.take(&now) && events.send(Event::Media(now)).is_err() {
+            return Ok(());
         }
     }
 }
@@ -2844,6 +2868,15 @@ mod tests {
         let mut louder = at(35.0, 105_000);
         louder.volume = Some((0.6, false));
         assert!(worth(&louder), "volume");
+
+        // A seek in bloop: the player's old position, read again before it has moved,
+        // must not pull the bar back; where it lands is sent.
+        let mut reporter = super::Reporter::default();
+        assert!(reporter.take(&at(30.0, 100_000)));
+        assert!(!reporter.take(&at(35.0, 105_000)));
+        reporter.seeked = true;
+        assert!(!reporter.take(&at(35.0, 105_000)), "the position before");
+        assert!(reporter.take(&at(90.0, 106_000)), "the position after");
     }
 
     #[cfg(windows)]

@@ -1411,12 +1411,14 @@ Not checked:
 ## Fixes: font, seek bar, naps and page fade (2026-12-28)
 
 - Each bug was reproduced by a failing test before its fix:
-  - `the_interface_font_is_one_windows_11_has`: the family the notch asks for is installed
-    (skipped where SegUIVar.ttf is missing).
+  - `the_interface_font_is_one_windows_11_has`: words shaped at regular, semibold and bold
+    all use Segoe UI Variable (skipped where SegUIVar.ttf is missing). Fixing the name alone
+    left semibold on Segoe UI.
   - `closing_the_notch_or_a_new_track_drops_a_seek`. The timer for a seek without a release
     is covered by `a_seek_without_a_release_settles_by_itself`, written with the fix.
   - `media_reports_do_not_keep_bloop_awake`. `positions_the_ui_already_knows_are_not_reported`
-    covers which reports are left out; it was written with the fix.
+    covers which reports are left out, and that the player's old position, read again just
+    after a seek, doesn't pull the bar back.
   - `the_veil_covers_the_words_of_a_new_page` renders a page off screen with the software
     renderer and reads its pixels (Windows only, no GPU or window). The words were pure
     white under the veil before the fix.
