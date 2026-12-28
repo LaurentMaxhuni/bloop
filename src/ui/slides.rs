@@ -2,7 +2,7 @@
 //! clicked. The chat is one button away, and opens directly from the shortcut, "Hey bloop",
 //! dictation into the prompt, or a click on a peek about a reply.
 
-use super::{Island, Message, SHOULDER, live, live::Notice};
+use super::{Island, Message, SHOULDER, ellipsis::ellipsis, live, live::Notice};
 use crate::{
     icons::Icon,
     platform,
@@ -31,6 +31,9 @@ pub const MUSIC: usize = 1;
 /// The slides panel's height; its width is the pill's plus this.
 pub const HEIGHT: f32 = 252.0;
 pub const EXTRA_WIDTH: f32 = 160.0;
+/// The weather symbols' font, for one colour like the notch's other icons. The text engine
+/// drops the last row of pixels of a colour emoji, which sliced the bottom off the cloud.
+const WEATHER_FONT: iced::Font = iced::Font::with_name("Segoe UI Symbol");
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -431,7 +434,7 @@ impl Island {
                 .map_or("", |p| p.city.as_str());
             column![
                 row![
-                    text(symbol).size(26),
+                    text(symbol).size(28).font(WEATHER_FONT),
                     text(reading.degrees(self.config.weather_fahrenheit))
                         .size(30)
                         .font(MEDIUM),
@@ -439,9 +442,9 @@ impl Island {
                 .spacing(6)
                 .align_y(Alignment::Center),
                 text(label).size(12),
-                text(city).size(12).color(t.muted_foreground),
+                ellipsis(city).size(12.0).color(t.muted_foreground),
             ]
-            .align_x(Alignment::End)
+            .align_x(Alignment::Center)
             .spacing(1)
             .into()
         } else if !self.slides.weather_error.is_empty() {
@@ -456,7 +459,7 @@ impl Island {
                 )
                 .on_press(Message::Slides(Action::RefreshLocation)),
             ]
-            .align_x(Alignment::End)
+            .align_x(Alignment::Center)
             .into()
         } else {
             text("Checking the weather…")
@@ -471,8 +474,7 @@ impl Island {
             .padding(14)
             .style(style::tile(surface, TILE_RADIUS));
         let weather = container(weather)
-            .width(Length::Fill)
-            .height(Length::Fill)
+            .center(Length::Fill)
             .padding(14)
             .style(style::tile(surface, TILE_RADIUS));
         row![clock, weather].spacing(8).height(Length::Fill).into()

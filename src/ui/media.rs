@@ -9,6 +9,7 @@
 
 use super::{
     Island, Message,
+    ellipsis::ellipsis,
     live::{Bars, eq_heights},
 };
 use crate::{
@@ -35,6 +36,9 @@ const NUDGE_ZETA: f32 = 0.6;
 const NUDGE_KICK: f32 = 400.0;
 /// A position report older than this is treated as fresh (a wrong clock, not a real age).
 const MAX_REPORT_AGE: Duration = Duration::from_secs(6 * 60 * 60);
+/// Width of the small equalizer after a playing title, and the gap before it.
+const TITLE_BARS: f32 = 11.0;
+const TITLE_GAP: f32 = 6.0;
 /// How often the Music slide's position moves on while playing.
 pub const PROGRESS_TICK: Duration = Duration::from_secs(1);
 /// The live equalizer's frame interval (about 30 fps).
@@ -503,13 +507,19 @@ impl Island {
     fn track_row(&self, layout: Layout, live: bool) -> Option<Element<'_, Message>> {
         let t = self.tokens();
         let track = self.now_playing.track.as_ref()?;
+        // The equalizer and its gap keep their place after a long title.
+        let bars = if track.playing {
+            TITLE_BARS + TITLE_GAP
+        } else {
+            0.0
+        };
         let mut title = row![
-            text(track.title.as_str())
+            ellipsis(track.title.as_str())
                 .size(layout.title)
                 .font(MEDIUM)
-                .wrapping(text::Wrapping::None)
+                .reserve(bars)
         ]
-        .spacing(6)
+        .spacing(TITLE_GAP)
         .align_y(Alignment::Center);
         if track.playing {
             title = title.push(
@@ -518,16 +528,15 @@ impl Island {
                     color: t.primary,
                     animate: live,
                 })
-                .width(11)
+                .width(TITLE_BARS)
                 .height(10),
             );
         }
         let words = column![
             container(title).width(Length::Fill).clip(true),
-            text(track.artist.as_str())
-                .size(12)
-                .color(t.muted_foreground)
-                .wrapping(text::Wrapping::None),
+            ellipsis(track.artist.as_str())
+                .size(12.0)
+                .color(t.muted_foreground),
         ]
         .spacing(2)
         .width(Length::Fill)

@@ -6,6 +6,7 @@ mod chats;
 mod companion;
 mod dashboard;
 mod dictation;
+mod ellipsis;
 mod focus;
 mod glow;
 mod jobs;
@@ -7040,6 +7041,98 @@ mod tests {
         next.track.as_mut().unwrap().title = "Another song".into();
         let _ = app.update(Message::Platform(platform::Event::Media(next)));
         assert_eq!(app.music.seeking, None, "another track");
+    }
+
+    /// The open slides drawn off screen: the pixels (RGBA) and the size.
+    #[cfg(windows)]
+    fn draw_slides(app: &mut Island) -> (Vec<u8>, Size<u32>) {
+        use iced::advanced::{Layout, layout, mouse, renderer, renderer::Headless, widget::Tree};
+        style::load_weights();
+        iced::advanced::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(std::borrow::Cow::Borrowed(icons::FONT_BYTES));
+        app.icons_ready = true;
+        app.slides.panel = slides::Panel::Slides;
+        let size = app.size_for(Shape::Expanded);
+        let mut renderer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(<iced::Renderer as Headless>::new(
+                style::REGULAR,
+                16.0.into(),
+                Some("tiny-skia"),
+            ))
+            .expect("the software renderer needs no GPU");
+        let mut element = app.slides_content();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &renderer::Style {
+                text_color: app.tokens().foreground,
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &iced::Rectangle::with_size(size),
+        );
+        let size = Size::new(size.width as u32, size.height as u32);
+        let pixels = renderer.screenshot(size, 1.0, app.notch_fill());
+        (pixels, size)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_weather_sits_in_the_middle_of_its_tile() {
+        let mut app = ready();
+        app.config.weather = true;
+        app.config.weather_place = Some(bloop::weather::Place {
+            latitude: 0.0,
+            longitude: 0.0,
+            city: "Zitni Potok".into(),
+        });
+        app.slides.go_to(0, false);
+        app.slides.weather = Some((
+            bloop::weather::Weather {
+                temperature: 4.0,
+                code: 3,
+                day: true,
+            },
+            Instant::now(),
+        ));
+        let (pixels, size) = draw_slides(&mut app);
+        let at = |x: u32, y: u32| {
+            let i = ((y * size.width + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        // The weather tile: right of the gap in the middle, below the tabs, inside its corners.
+        let (left, right) = (size.width / 2 + 24, size.width - SHOULDER as u32 - 16 - 20);
+        let (top, bottom) = (size.height - 14 - 130, size.height - 14 - 12);
+        let tile = at(left, bottom);
+        let ink = |x: u32, y: u32| at(x, y).iter().zip(tile).any(|(a, b)| a.abs_diff(b) > 40);
+        let columns: Vec<u32> = (left..right)
+            .filter(|&x| (top..bottom).any(|y| ink(x, y)))
+            .collect();
+        let rows: Vec<u32> = (top..bottom)
+            .filter(|&y| (left..right).any(|x| ink(x, y)))
+            .collect();
+        let middle = |v: &[u32]| (v[0] + v[v.len() - 1]) as f32 / 2.0;
+        // The tiles split the width inside the 16 px margins, with 8 px between them.
+        let inner = size.width as f32 - 2.0 * (SHOULDER + 16.0);
+        let centre = size.width as f32 - SHOULDER - 16.0 - (inner - 8.0) / 4.0;
+        assert!(
+            (middle(&columns) - centre).abs() < 4.0,
+            "{columns:?} {centre}"
+        );
+        // Above and below: the tile runs from under the tabs to 14 px above the edge.
+        let space = (rows[0], size.height - 14 - rows[rows.len() - 1]);
+        assert!(space.1 > 20 && rows[0] > top, "{space:?}");
     }
 
     #[test]

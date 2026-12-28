@@ -699,6 +699,13 @@ The user said the notch still did not feel like macOS and had no micro-animation
   takes the family only at an exact weight, and this one variable file is listed at 400, so
   `style::load_weights` lists it again at 600 and 700 at startup.
 
+- **Long titles (2026-12-28).** Iced 0.14 can wrap or cut text but not shorten it, so
+  `ui::ellipsis` measures the line at layout and ends it in "…". It can reserve room for
+  what follows in a row, which keeps the equalizer beside a long song title.
+- **Weather symbols (2026-12-28).** They are drawn in one colour from Segoe UI Symbol. The
+  text engine (swash) drops the last row or column of pixels of a colour emoji, which took
+  the bottom outline off the cloud at any size.
+
 ### Animated hover and press (2026-12-09)
 
 Iced swaps a button's style the instant the pointer arrives. `ui::glow` wraps a button

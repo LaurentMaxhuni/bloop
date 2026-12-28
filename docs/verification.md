@@ -1426,8 +1426,12 @@ Not checked:
 - On screen (Windows 11, 1920x1080 at 100 %, debug build, a copy of the user's data): Now,
   Music and chat in dark and light, Controls in dark, and the app window's Home page in both
   themes, captured with `PrintWindow`. The new font shows in regular, semibold and bold.
-  Album art, position and volume came from a real browser session. Found: a long title on
-  the Music slide is cut mid-letter and pushes its equalizer out; the weather cloud's
-  bottom edge is clipped and its tile looks unbalanced.
+  Album art, position and volume came from a real browser session. Found and then fixed: a
+  long title on the Music slide was cut mid-letter and pushed its equalizer out; the weather
+  cloud's bottom edge was clipped and its tile looked unbalanced.
+- The two fixes were checked by rendering the real Now and Music slides off screen with the
+  software renderer in dark and light, not in a running bloop. Tests:
+  `long_words_end_in_an_ellipsis_that_fits`, `a_long_title_leaves_room_for_what_follows` and
+  `the_weather_sits_in_the_middle_of_its_tile` (it fails on the old layout).
 - Not checked: anything that moves or needs a pointer (hover, theme and page fades, chat
   animations), a real seek, other page layouts and display scales, and Linux.
