@@ -1287,3 +1287,151 @@ Not checked:
   heard "Hey Blake" as "Hey Bloop".
 - Live microphone speech, real room noise, mixed DPI and frame pacing on other
   displays were outside these fixture checks.
+
+## Island feel (2026-12-09)
+
+- Captured Now, Music and Controls with `BLOOP_DEBUG_SLIDE=<n> BLOOP_DEBUG_PIN=1`, before
+  and after, against a copy of the user's data. `BLOOP_DEBUG_PIN` is new: a background
+  launch can't take the foreground, so the debug-opened notch used to close at once.
+- Burst-captured the open on screen: the width went 121 → 445 px peak → 432 px settled,
+  in about 0.4 s, with the content rising in during the last third.
+- Tests cover the bounded overshoot, closing without overshoot, the overshoot staying
+  inside the canvas, uneven frame spacing with both damping modes, and the tab pill and
+  slide shift settling and snapping under reduce motion.
+- Not checked: the hover pill's bounce on screen (that needs a real pointer), the slide
+  change on screen, Windows 10 font fallback, and other DPI scales.
+- Hover and press glow: unit tests cover the fade in and out, the press going down
+  faster than it comes back, and snapping. Not seen on screen: that needs a real pointer.
+- Chat panel restyle: built and tested, but not captured on screen. The user was using
+  the desktop, and their clicks dismissed the debug-opened notch.
+
+## Now playing: art, position and motion (2026-12-09)
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass
+  (Windows x64).
+- The ignored real-session test (`media_thread_reports_volume_and_session`) ran against
+  this PC's media session. It read a timeline (202 s track, seekable) and decoded art
+  (150x83 thumbnail from a browser session). A Refresh with nothing changed still sent
+  nothing new. It only reads; it doesn't control playback.
+- Unit tests: GSMTC tick conversion and live streams without a length; art scaling;
+  extrapolation (playing, paused, past the end, rate, report age, clock skew); the
+  one-second tick and the live equalizer only on the open Music slide while playing
+  (not paused, not another slide, not the chat, not during a drag, not with reduce
+  motion for the bars); the seek drag; the play/pause cross-fade and the mute fade
+  settling and stopping frames; the skip nudge peaking between 8 and 12 px each way and
+  settling at 0; reduce motion and a closed notch snapping; art uploaded once per
+  picture and cleared without art; both layouts building with and without art.
+- **Not seen on screen.** bloop was not launched (the user's copy was running, and
+  they were using the desktop). The art's rounding, the slim sliders, the cross-fades,
+  the nudge, the self-animating equalizers and the layout fitting the slide's height are
+  untested visually. So are a real seek click, the tiny-skia fallback renderer drawing
+  rounded images, and other DPI scales.
+- Not checked: a Linux build (no Linux C toolchain here; CI covers it), and an app that
+  gives Windows a web URL for its art (see architecture.md).
+## Theme crossfade (2026-12-09)
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
+- Unit tests:
+  - `style::tests::lerp_ends_are_the_themes`: the blend's ends equal `Tokens::new`,
+    and the middle lies between them.
+  - `theme_switch_crossfades_and_settles`: no frames at rest. The toggle asks for frames
+    and blends steadily, 95 % of the way in 13–19 frames at 60 Hz and settled within 30,
+    passing through mid values. The
+    glyph dips halfway and `light()` flips there. It settles on exactly the light tokens,
+    notch fill, surface and raised fill, with no more frames, then fades back to dark.
+  - `theme_switch_can_reverse_mid_way`.
+  - `reduce_motion_snaps_the_theme`: the switch is immediate and asks for no frames.
+  - `following_windows_blends_its_switch`: an OS theme change under "Follow Windows"
+    blends over frames instead of snapping.
+  - `the_saved_theme_loads_without_a_crossfade`.
+- Not seen on screen. bloop was not launched, because the user's installed copy was
+  running and they were using the desktop. The look of the crossfade, the sun/moon
+  shrink and swap, the blink, and the Settings window fading have not been checked by
+  eye. The theme glyph's fixed box (16 or 18 px wide, line height 1.3) was not compared
+  with the icon font's advance. The box is used at rest too, so nothing shifts during a
+  fade, but the theme button could be a pixel wider or narrower than its neighbours.
+## Chat micro-animations (2026-12-09)
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
+- `ui::chat_motion` unit tests check that each effect settles:
+  - the send button overshoots in and leaves without bouncing back;
+  - the Stop pop settles, and the same state again doesn't pop;
+  - the bubble rise, the composer ghost, the reply start and the copy pop;
+  - the shake peaks at 4 to 9 px, swings both ways and stops;
+  - the dots peak one after another;
+  - snapping ends every effect.
+- `ui::appear` tests check the rest look and that scaling keeps its anchor.
+- App tests in `ui.rs` drive `update` and `Message::Frame`:
+  - the send button follows the field;
+  - the bubble rises once and doesn't replay on a view rebuild, a tick, the reply, or
+    a chat switch, and effects are keyed to their chat;
+  - Retry doesn't re-rise the bubble;
+  - the reply fades up once and more text doesn't restart it;
+  - waiting asks for no frames of its own;
+  - an error and Stop shake, but Cancel with nothing running and Quit don't;
+  - the copy check clears after its own timer and ignores a stale one;
+  - reduce motion snaps everything and asks for no frames.
+- The tests build `chat_view` in each state: waiting with dots, mid-rise with the
+  ghost, the reply starting, mid-shake, the copy check, and reduce motion. This checks
+  that the view builds, not how it looks.
+- **Not seen on screen.** bloop wasn't launched, because the installed copy was running
+  and the user was using the desktop. None of the following was checked by eye:
+  - the motion itself and the spring feel;
+  - whether the veils match the surfaces (`notch_fill` in the history, the capsule
+    colour in the composer), including in the light theme;
+  - whether the ghost text lines up with the field's own text;
+  - the layering inside the scrollable;
+  - the dots' look.
+  - With a very short reply, the actions row can appear while the reply is still
+    rising, and its top edge is briefly under the reply's veil.
+- No offscreen renderer exists here: tiny-skia is only the Windows fallback. Rendering
+  frames to images would need new test code, so it wasn't done.
+## Micro-animations everywhere (2026-12-09)
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass
+  (280 UI/binary tests, all library and integration tests).
+- New unit tests: a disabled button neither glows nor dips; filled buttons tint toward
+  the background; the switch knob slides and settles, snaps under reduce motion, and a
+  new switch in the same place doesn't slide; the focus ring fades in and out and the
+  focus probe sees focus; the tooltip waits out its delay, fades, and asks for frames only
+  while fading (none under reduce motion); a new page rises and settles, and snaps under
+  reduce motion; the hovered pill swells to compact + (6, 2), settles with no frames,
+  takes the click across its whole width, keeps its words in place at every notch
+  position, shrinks back when the pointer leaves (the
+  region is re-cut), swells again on return, snaps under reduce motion, and a peek never
+  swells.
+- Not seen on screen: none of it. The user's installed copy was running and the user was
+  at the desktop, so no build was launched and no pointer was simulated. Unchecked by eye:
+  the tints on light, dark and accent buttons, the knob's motion and colours, the ring
+  fade, the tooltip fade and rise, the page rise, the select glow, and the pill swell's
+  look and its region. Ghost buttons now keep muted text under an 8 % glow where the old
+  hover brightened the text on a ~12 % step, so a dark-mode Ghost hover (sidebar, "Skip
+  setup") is softer than before; that wants a look on screen.
+
+## Fixes: font, seek bar, naps and page fade (2026-12-28)
+
+- Each bug was reproduced by a failing test before its fix:
+  - `the_interface_font_is_one_windows_11_has`: words shaped at regular, semibold and bold
+    all use Segoe UI Variable (skipped where SegUIVar.ttf is missing). Fixing the name alone
+    left semibold on Segoe UI.
+  - `closing_the_notch_or_a_new_track_drops_a_seek`. The timer for a seek without a release
+    is covered by `a_seek_without_a_release_settles_by_itself`, written with the fix.
+  - `media_reports_do_not_keep_bloop_awake`. `positions_the_ui_already_knows_are_not_reported`
+    covers which reports are left out, and that the player's old position, read again just
+    after a seek, doesn't pull the bar back.
+  - `the_veil_covers_the_words_of_a_new_page` renders a page off screen with the software
+    renderer and reads its pixels (Windows only, no GPU or window). The words were pure
+    white under the veil before the fix.
+- `cargo fmt --check`, clippy and all tests pass with and without `--features dictation`.
+- On screen (Windows 11, 1920x1080 at 100 %, debug build, a copy of the user's data): Now,
+  Music and chat in dark and light, Controls in dark, and the app window's Home page in both
+  themes, captured with `PrintWindow`. The new font shows in regular, semibold and bold.
+  Album art, position and volume came from a real browser session. Found and then fixed: a
+  long title on the Music slide was cut mid-letter and pushed its equalizer out; the weather
+  cloud's bottom edge was clipped and its tile looked unbalanced.
+- The two fixes were checked by rendering the real Now and Music slides off screen with the
+  software renderer in dark and light, not in a running bloop. Tests:
+  `long_words_end_in_an_ellipsis_that_fits`, `a_long_title_leaves_room_for_what_follows` and
+  `the_weather_sits_in_the_middle_of_its_tile` (it fails on the old layout).
+- Not checked: anything that moves or needs a pointer (hover, theme and page fades, chat
+  animations), a real seek, other page layouts and display scales, and Linux.

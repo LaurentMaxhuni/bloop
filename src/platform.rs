@@ -1646,6 +1646,176 @@ pub struct Track {
     pub can_previous: bool,
     pub can_next: bool,
     pub can_toggle: bool,
+    /// Where the track is, when the app reports a length (live streams don't).
+    pub timeline: Option<Timeline>,
+    /// The album art, when the app provides one.
+    pub art: Option<Art>,
+}
+
+/// A track's position as the app last reported it. The UI moves it on from `reported`
+/// while playing, so nothing here needs re-reading every second.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Timeline {
+    /// Seconds from the start of the track at `reported`.
+    pub position: f32,
+    /// The track's length in seconds (more than 0).
+    pub duration: f32,
+    /// When the app reported `position`, in milliseconds since the Unix epoch.
+    pub reported: i64,
+    /// Playback speed, 1.0 normally.
+    pub rate: f32,
+    /// Whether the app accepts a new position.
+    pub can_seek: bool,
+}
+
+/// Album art, scaled down and decoded to RGBA on the media thread.
+#[derive(Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Art {
+    /// A hash of the pixels: the same picture keeps the same id.
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
+impl PartialEq for Art {
+    fn eq(&self, other: &Self) -> bool {
+        (self.id, self.width, self.height) == (other.id, other.width, other.height)
+    }
+}
+
+impl std::fmt::Debug for Art {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Art({:x}, {}x{})", self.id, self.width, self.height)
+    }
+}
+
+/// The largest thumbnail bloop reads, in bytes; larger ones are skipped.
+#[cfg(windows)]
+const MAX_ART_BYTES: u64 = 4 * 1024 * 1024;
+/// Thumbnails larger than this on either side are skipped rather than decoded.
+#[cfg(windows)]
+const MAX_ART_SOURCE: u32 = 4096;
+/// The decoded art's longer side, in pixels (enough for the 60 px tile at 300 %).
+#[cfg(windows)]
+const ART_SIDE: u32 = 192;
+
+/// Builds a [`Timeline`] from GSMTC's values (100 ns ticks; `updated` is a Windows
+/// `DateTime`, ticks since 1601). `None` without a length, as for live streams.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn timeline_from(
+    start: i64,
+    end: i64,
+    position: i64,
+    updated: i64,
+    rate: f32,
+    can_seek: bool,
+) -> Option<Timeline> {
+    /// 100 ns ticks between 1601-01-01 and 1970-01-01.
+    const EPOCH_GAP: i64 = 116_444_736_000_000_000;
+    let duration = (end - start) as f64 / 1e7;
+    if duration.is_nan() || duration <= 0.5 {
+        return None;
+    }
+    let position = ((position - start) as f64 / 1e7).clamp(0.0, duration);
+    Some(Timeline {
+        position: position as f32,
+        duration: duration as f32,
+        reported: if updated > EPOCH_GAP {
+            (updated - EPOCH_GAP) / 10_000
+        } else {
+            0
+        },
+        rate: if rate.is_finite() && rate > 0.0 {
+            rate
+        } else {
+            1.0
+        },
+        can_seek,
+    })
+}
+
+/// Decides which of the media thread's readings go to the UI.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Reporter {
+    /// The last reading, sent or not: the same one again is never news. Right after a seek
+    /// the player often still reports where it was.
+    seen: Option<NowPlaying>,
+    /// The last reading sent.
+    sent: Option<NowPlaying>,
+    /// A seek was asked for and nothing has been sent since.
+    seeked: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Reporter {
+    /// Whether to send this reading.
+    fn take(&mut self, now: &NowPlaying) -> bool {
+        if self.seen.as_ref() == Some(now) {
+            return false;
+        }
+        self.seen = Some(now.clone());
+        if !worth_reporting(self.sent.as_ref(), now, self.seeked) {
+            return false;
+        }
+        self.seeked = false;
+        self.sent = Some(now.clone());
+        true
+    }
+}
+
+/// Whether the UI needs `now`, given the last report it got. Players repeat their position
+/// every few seconds; one the UI has already worked out for itself is left out, so a closed
+/// notch isn't redrawn for it. `exact` takes any difference (after a seek, whose outcome the
+/// UI has only guessed).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn worth_reporting(last: Option<&NowPlaying>, now: &NowPlaying, exact: bool) -> bool {
+    let Some(last) = last else {
+        return true;
+    };
+    if last == now {
+        return false;
+    }
+    if exact || last.volume != now.volume {
+        return true;
+    }
+    let (Some(a), Some(b)) = (&last.track, &now.track) else {
+        return true;
+    };
+    let (Some(from), Some(to)) = (a.timeline, b.timeline) else {
+        return true;
+    };
+    let same_details = Track {
+        timeline: None,
+        ..a.clone()
+    } == Track {
+        timeline: None,
+        ..b.clone()
+    };
+    !(same_details && expected(&from, &to, b.playing))
+}
+
+/// Whether `to` is where `from` would have got to by itself, within a second.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expected(from: &Timeline, to: &Timeline, playing: bool) -> bool {
+    if from.reported <= 0
+        || to.reported <= 0
+        || from.can_seek != to.can_seek
+        || from.rate != to.rate
+        || (from.duration - to.duration).abs() > 0.5
+    {
+        return false;
+    }
+    let moved = if playing {
+        (to.reported - from.reported) as f32 / 1000.0 * from.rate
+    } else {
+        0.0
+    };
+    let position = (from.position + moved).clamp(0.0, from.duration);
+    (position - to.position).abs() < 1.0
 }
 
 /// A media control from the UI.
@@ -1663,12 +1833,16 @@ pub enum MediaControl {
     Previous,
     SetVolume(f32),
     ToggleMute,
+    /// Jump to this many seconds into the track.
+    Seek(f32),
 }
 
 #[cfg(windows)]
 enum MediaSignal {
     /// A session event fired; re-read.
     Changed,
+    /// The track's details changed (title, art): re-read, including the art.
+    Properties,
     Control(MediaControl),
 }
 
@@ -1718,10 +1892,24 @@ fn media_loop(
             Ok(())
         })
     }
+    /// The handler for the track's details, which also re-reads the art.
+    fn properties<
+        S: windows::core::RuntimeType + 'static,
+        A: windows::core::RuntimeType + 'static,
+    >(
+        tx: std::sync::mpsc::Sender<MediaSignal>,
+    ) -> TypedEventHandler<S, A> {
+        TypedEventHandler::new(move |_, _| {
+            let _ = tx.send(MediaSignal::Properties);
+            Ok(())
+        })
+    }
     manager.CurrentSessionChanged(&changed(signal.clone()))?;
     // The session whose events we hold, with its subscription tokens.
-    let mut watched: Option<(Session, i64, i64)> = None;
-    let mut last: Option<NowPlaying> = None;
+    let mut watched: Option<(Session, [i64; 3])> = None;
+    // The current session's art, read when its details change (never on a timer).
+    let mut art: Option<Art> = None;
+    let mut reporter = Reporter::default();
     // The session `MediaControl::Pause` paused, which `Play` resumes.
     let mut paused: Option<Session> = None;
     let mut next = Some(MediaSignal::Changed);
@@ -1734,6 +1922,7 @@ fn media_loop(
             },
         };
         let session = manager.GetCurrentSession().ok();
+        let mut reread_art = matches!(message, MediaSignal::Properties);
         if let MediaSignal::Control(control) = message {
             let result = match (control, &session) {
                 (MediaControl::TogglePlay, Some(s)) => {
@@ -1760,6 +1949,10 @@ fn media_loop(
                     }
                     Ok(())
                 }
+                (MediaControl::Seek(seconds), Some(s)) => {
+                    reporter.seeked = true;
+                    seek(s, seconds)
+                }
                 _ => Ok(()),
             };
             if let Err(error) = result {
@@ -1768,45 +1961,155 @@ fn media_loop(
         }
         // Follow the current session's own events.
         let same = match (&watched, &session) {
-            (Some((w, _, _)), Some(s)) => w == s,
+            (Some((w, _)), Some(s)) => w == s,
             (None, None) => true,
             _ => false,
         };
         if !same {
-            if let Some((old, a, b)) = watched.take() {
+            if let Some((old, [a, b, c])) = watched.take() {
                 let _ = old.RemovePlaybackInfoChanged(a);
                 let _ = old.RemoveMediaPropertiesChanged(b);
+                let _ = old.RemoveTimelinePropertiesChanged(c);
             }
             if let Some(s) = &session {
                 let a = s.PlaybackInfoChanged(&changed(signal.clone()))?;
-                let b = s.MediaPropertiesChanged(&changed(signal.clone()))?;
-                watched = Some((s.clone(), a, b));
+                let b = s.MediaPropertiesChanged(&properties(signal.clone()))?;
+                let c = s.TimelinePropertiesChanged(&changed(signal.clone()))?;
+                watched = Some((s.clone(), [a, b, c]));
             }
+            art = None;
+            reread_art = true;
         }
         let track = session.as_ref().and_then(|s| {
             let info = s.GetPlaybackInfo().ok()?;
             let controls = info.Controls().ok()?;
             let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+            if reread_art {
+                art = read_art(&props);
+            }
+            let playing = info.PlaybackStatus().ok() == Some(Status::Playing);
+            let rate = info.PlaybackRate().and_then(|r| r.Value()).unwrap_or(1.0) as f32;
+            let can_seek = controls.IsPlaybackPositionEnabled().unwrap_or(false);
+            let timeline = s.GetTimelineProperties().ok().and_then(|t| {
+                timeline_from(
+                    t.StartTime().ok()?.Duration,
+                    t.EndTime().ok()?.Duration,
+                    t.Position().ok()?.Duration,
+                    t.LastUpdatedTime().ok()?.UniversalTime,
+                    rate,
+                    can_seek,
+                )
+            });
             Some(Track {
                 title: props.Title().map(|t| t.to_string()).unwrap_or_default(),
                 artist: props.Artist().map(|t| t.to_string()).unwrap_or_default(),
-                playing: info.PlaybackStatus().ok() == Some(Status::Playing),
+                playing,
                 can_previous: controls.IsPreviousEnabled().unwrap_or(false),
                 can_next: controls.IsNextEnabled().unwrap_or(false),
                 can_toggle: controls.IsPlayPauseToggleEnabled().unwrap_or(false),
+                timeline,
+                art: art.clone(),
             })
         });
         let now = NowPlaying {
             track: track.filter(|t| !t.title.is_empty()),
             volume: read_volume(),
         };
-        if last.as_ref() != Some(&now) {
-            last = Some(now.clone());
-            if events.send(Event::Media(now)).is_err() {
-                return Ok(());
-            }
+        if reporter.take(&now) && events.send(Event::Media(now)).is_err() {
+            return Ok(());
         }
     }
+}
+
+/// Asks the session to jump to `seconds` into the track, when it allows seeking.
+#[cfg(windows)]
+fn seek(
+    session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+    seconds: f32,
+) -> windows::core::Result<()> {
+    let allowed = session
+        .GetPlaybackInfo()
+        .and_then(|i| i.Controls())
+        .and_then(|c| c.IsPlaybackPositionEnabled())
+        .unwrap_or(false);
+    if !allowed || !seconds.is_finite() {
+        return Ok(());
+    }
+    let start = session
+        .GetTimelineProperties()
+        .and_then(|t| t.StartTime())
+        .map_or(0, |t| t.Duration);
+    let ticks = start + (f64::from(seconds.max(0.0)) * 1e7) as i64;
+    session
+        .TryChangePlaybackPositionAsync(ticks)?
+        .join()
+        .map(drop)
+}
+
+/// Reads and decodes the track's thumbnail with Windows' own image decoders, scaled so its
+/// longer side is at most [`ART_SIDE`]. `None` without art, or when it is too large.
+#[cfg(windows)]
+fn read_art(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<Art> {
+    use std::hash::{Hash, Hasher};
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
+        BitmapTransform, ColorManagementMode, ExifOrientationMode,
+    };
+    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > MAX_ART_BYTES {
+        return None;
+    }
+    let decoder = BitmapDecoder::CreateAsync(&stream).ok()?.join().ok()?;
+    let (width, height) = (decoder.PixelWidth().ok()?, decoder.PixelHeight().ok()?);
+    if width == 0 || height == 0 || width > MAX_ART_SOURCE || height > MAX_ART_SOURCE {
+        return None;
+    }
+    let (width, height) = art_size(width, height);
+    let transform = BitmapTransform::new().ok()?;
+    transform.SetScaledWidth(width).ok()?;
+    transform.SetScaledHeight(height).ok()?;
+    transform
+        .SetInterpolationMode(BitmapInterpolationMode::Fant)
+        .ok()?;
+    let pixels = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Rgba8,
+            BitmapAlphaMode::Straight,
+            &transform,
+            ExifOrientationMode::IgnoreExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )
+        .ok()?
+        .join()
+        .ok()?
+        .DetachPixelData()
+        .ok()?;
+    if pixels.len() != width as usize * height as usize * 4 {
+        return None;
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    pixels.as_slice().hash(&mut hasher);
+    Some(Art {
+        id: hasher.finish(),
+        width,
+        height,
+        rgba: std::sync::Arc::from(pixels.as_slice()),
+    })
+}
+
+/// The decoded size for a `width` x `height` thumbnail: the longer side at most
+/// [`ART_SIDE`], the aspect kept, never upscaled.
+#[cfg(windows)]
+fn art_size(width: u32, height: u32) -> (u32, u32) {
+    let longer = width.max(height);
+    if longer <= ART_SIDE {
+        return (width, height);
+    }
+    let scale = |side: u32| ((u64::from(side) * u64::from(ART_SIDE)) / u64::from(longer)).max(1);
+    (scale(width) as u32, scale(height) as u32)
 }
 
 #[cfg(windows)]
@@ -2509,6 +2812,82 @@ pub fn type_text(text: &str, window: isize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timeline_reads_gsmtc_ticks() {
+        // 100 ns ticks: a 3 minute track 30 s in, reported at the Unix epoch + 1 s.
+        let epoch = 116_444_736_000_000_000_i64;
+        let t = super::timeline_from(0, 1_800_000_000, 300_000_000, epoch + 10_000_000, 1.0, true)
+            .unwrap();
+        assert_eq!((t.position, t.duration, t.reported), (30.0, 180.0, 1000));
+        assert!(t.can_seek);
+        // A start offset is taken off, and a position past the end is held at the end.
+        let t = super::timeline_from(50, 100_000_050, 200_000_050, 0, 1.0, false).unwrap();
+        assert_eq!((t.position, t.duration, t.reported), (10.0, 10.0, 0));
+        // Live streams report no length; a bogus rate counts as 1.
+        assert!(super::timeline_from(0, 0, 5, 0, 1.0, true).is_none());
+        let t = super::timeline_from(0, 100_000_000, 0, 0, f32::NAN, true).unwrap();
+        assert_eq!(t.rate, 1.0);
+    }
+
+    #[test]
+    fn positions_the_ui_already_knows_are_not_reported() {
+        use super::{NowPlaying, Timeline, Track, worth_reporting};
+        let at = |position: f32, reported: i64| NowPlaying {
+            track: Some(Track {
+                title: "Song".into(),
+                playing: true,
+                timeline: Some(Timeline {
+                    position,
+                    duration: 180.0,
+                    reported,
+                    rate: 1.0,
+                    can_seek: true,
+                }),
+                ..Track::default()
+            }),
+            volume: Some((0.5, false)),
+        };
+        let last = at(30.0, 100_000);
+        let worth = |now: &NowPlaying| worth_reporting(Some(&last), now, false);
+        assert!(worth_reporting(None, &last, false), "the first report");
+        assert!(!worth(&last), "nothing new");
+        assert!(!worth(&at(35.2, 105_000)), "five seconds on, as expected");
+        assert!(worth(&at(90.0, 105_000)), "someone sought in the player");
+        assert!(worth(&at(30.0, 105_000)), "stalled");
+        assert!(worth(&at(35.0, 0)), "no report time to go by");
+        assert!(
+            worth_reporting(Some(&last), &at(35.2, 105_000), true),
+            "after a seek even an expected position corrects the UI's guess"
+        );
+        let mut paused = at(35.0, 105_000);
+        paused.track.as_mut().unwrap().playing = false;
+        assert!(worth(&paused), "paused");
+        let mut next = at(35.0, 105_000);
+        next.track.as_mut().unwrap().title = "Another".into();
+        assert!(worth(&next), "another track");
+        let mut louder = at(35.0, 105_000);
+        louder.volume = Some((0.6, false));
+        assert!(worth(&louder), "volume");
+
+        // A seek in bloop: the player's old position, read again before it has moved,
+        // must not pull the bar back; where it lands is sent.
+        let mut reporter = super::Reporter::default();
+        assert!(reporter.take(&at(30.0, 100_000)));
+        assert!(!reporter.take(&at(35.0, 105_000)));
+        reporter.seeked = true;
+        assert!(!reporter.take(&at(35.0, 105_000)), "the position before");
+        assert!(reporter.take(&at(90.0, 106_000)), "the position after");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn art_is_scaled_down_never_up() {
+        assert_eq!(super::art_size(100, 80), (100, 80));
+        assert_eq!(super::art_size(1280, 720), (192, 108));
+        assert_eq!(super::art_size(300, 3000), (19, 192));
+        assert_eq!(super::art_size(4096, 1), (192, 1));
+    }
+
     /// Starts the real media thread and waits for its first report.
     #[cfg(windows)]
     #[test]
@@ -2529,7 +2908,10 @@ mod tests {
         };
         println!(
             "track: {:?}",
-            first.track.as_ref().map(|t| (t.playing, t.can_next))
+            first
+                .track
+                .as_ref()
+                .map(|t| (t.playing, t.can_next, t.timeline, &t.art))
         );
         println!("volume: {:?}", first.volume);
         assert!(first.volume.is_some(), "speakers should report a volume");

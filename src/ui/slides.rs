@@ -2,13 +2,14 @@
 //! clicked. The chat is one button away, and opens directly from the shortcut, "Hey bloop",
 //! dictation into the prompt, or a click on a peek about a reply.
 
-use super::{Island, Message, SHOULDER, live, live::Notice};
+use super::{Island, Message, SHOULDER, ellipsis::ellipsis, live, live::Notice};
 use crate::{
-    icons::{self, Icon},
+    icons::Icon,
     platform,
     presence::Shape,
     style::{self, MEDIUM, Variant},
 };
+use bloop::motion::{self, Spring};
 use bloop::{companion, weather};
 use iced::{
     Alignment, Element, Length, Padding, Task,
@@ -26,10 +27,13 @@ pub enum Panel {
 
 pub const SLIDES: usize = 3;
 const NOW: usize = 0;
-const MUSIC: usize = 1;
+pub const MUSIC: usize = 1;
 /// The slides panel's height; its width is the pill's plus this.
 pub const HEIGHT: f32 = 252.0;
 pub const EXTRA_WIDTH: f32 = 160.0;
+/// The weather symbols' font, for one colour like the notch's other icons. The text engine
+/// drops the last row of pixels of a colour emoji, which sliced the bottom off the cloud.
+const WEATHER_FONT: iced::Font = iced::Font::with_name("Segoe UI Symbol");
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -47,14 +51,74 @@ pub enum Action {
     RefreshLocation,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct State {
     pub panel: Panel,
     pub slide: usize,
+    /// The selected tab's pill, in hundredths of a tab, sliding between tabs.
+    pub tab: Spring,
+    /// The slide's sideways offset in pixels as a new slide comes in, settling at 0.
+    pub shift: Spring,
     /// The last reading and when it arrived.
     pub weather: Option<(weather::Weather, Instant)>,
     pub weather_busy: bool,
     pub weather_error: String,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            panel: Panel::default(),
+            slide: 0,
+            tab: Spring::new(0.0),
+            shift: Spring::new(0.0),
+            weather: None,
+            weather_busy: false,
+            weather_error: String::new(),
+        }
+    }
+}
+
+/// Corner radius of the tiles inside the open notch.
+pub const TILE_RADIUS: f32 = 18.0;
+
+/// How far a new slide travels in from the side, in pixels.
+const SHIFT: f32 = 28.0;
+/// Stiffness and damping of the tab pill and the slide change: quick, with a small settle.
+const TAB_K: f32 = 420.0;
+const TAB_ZETA: f32 = 0.8;
+
+impl State {
+    /// Shows `slide`, sliding the tab pill to it and the new slide in from its side.
+    /// With `animate` false (reduce motion, or the panel is closed) both jump.
+    pub fn go_to(&mut self, slide: usize, animate: bool) {
+        let slide = slide.min(SLIDES - 1);
+        let from = self.slide;
+        self.slide = slide;
+        self.tab.target = slide as f32 * 100.0;
+        if animate && slide != from {
+            self.shift.value = if slide > from { SHIFT } else { -SHIFT };
+            self.shift.velocity = 0.0;
+            self.shift.target = 0.0;
+        } else {
+            self.tab.snap();
+            self.shift = Spring::new(0.0);
+        }
+    }
+
+    pub fn moving(&self) -> bool {
+        !self.tab.settled() || !self.shift.settled()
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        self.tab.step(TAB_K, TAB_ZETA, dt);
+        self.shift.step(TAB_K, motion::CRITICAL, dt);
+    }
+
+    pub fn snap(&mut self) {
+        self.tab.snap();
+        self.shift.snap();
+    }
 }
 
 impl Island {
@@ -94,13 +158,16 @@ impl Island {
     pub(super) fn slides_action(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Show(slide) => {
-                self.slides.slide = slide.min(SLIDES - 1);
+                let animate = self.is_open() && !self.reduce_motion();
+                self.slides.go_to(slide, animate);
                 self.refresh_media();
                 return self.refresh_weather();
             }
             Action::Step(step) => {
                 let n = SLIDES as i32;
-                self.slides.slide = (self.slides.slide as i32 + step).rem_euclid(n) as usize;
+                let slide = (self.slides.slide as i32 + step).rem_euclid(n) as usize;
+                let animate = self.is_open() && !self.reduce_motion();
+                self.slides.go_to(slide, animate);
                 self.refresh_media();
                 return self.refresh_weather();
             }
@@ -214,24 +281,43 @@ impl Island {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
-        let mut tabs = row![].spacing(4);
+        // Borderless tabs over a pill that slides to the selected one.
+        let mut tabs = row![];
         for (index, label) in ["Now", "Music", "Controls"].into_iter().enumerate() {
-            let variant = match (index == self.slides.slide, self.light()) {
-                (true, true) => Variant::Outline,
-                (true, false) => Variant::Secondary,
-                (false, _) => Variant::Ghost,
-            };
+            // The label brightens as the pill arrives under it.
+            let near = 1.0
+                - ((self.slides.tab.value / 100.0) - index as f32)
+                    .abs()
+                    .min(1.0);
+            let color = style::mix(t.muted_foreground, t.foreground, near);
             tabs = tabs.push(
-                button(container(text(label).size(12).font(MEDIUM)).center_x(Length::Fill))
+                self.glow(
+                    button(
+                        container(text(label).size(12).font(MEDIUM).color(color))
+                            .center_x(Length::Fill),
+                    )
                     .padding([6, 8])
                     .width(Length::Fill)
-                    .style(style::btn(t, variant))
+                    .style(style::btn(t, Variant::Bare))
                     .on_press(Message::Slides(Action::Show(index))),
+                    999.0,
+                ),
             );
         }
-        let tabs = container(tabs)
-            .padding(4)
-            .style(style::card(t, style::notch_surface(self.light())));
+        let at = (self.slides.tab.value * 10.0).clamp(0.0, (SLIDES as f32 - 1.0) * 1000.0);
+        let before = at.round() as u16;
+        let after = ((SLIDES as f32 - 1.0) * 1000.0 - at).round() as u16;
+        let pill = row![
+            Space::new().width(Length::FillPortion(before.max(1))),
+            container(Space::new())
+                .width(Length::FillPortion(1000))
+                .height(Length::Fill)
+                .style(style::tile(self.raised(), 999.0)),
+            Space::new().width(Length::FillPortion(after.max(1))),
+        ];
+        let tabs = container(iced::widget::stack![pill, tabs].height(28))
+            .padding(3)
+            .style(style::tile(self.surface(), 999.0));
         let slide = match self.slides.slide {
             NOW => self.now_slide(),
             MUSIC => self.music_slide(),
@@ -243,7 +329,7 @@ impl Island {
                 .style(style::scroll(t))
                 .into()
         } else {
-            mouse_area(container(slide).height(Length::Fill))
+            mouse_area(self.shifted(slide))
                 .on_scroll(|delta| {
                     let d = match delta {
                         iced::mouse::ScrollDelta::Lines { x, y } => x + y,
@@ -261,6 +347,34 @@ impl Island {
                 left: SHOULDER + 16.0,
                 right: SHOULDER + 16.0,
             })
+            .into()
+    }
+
+    /// `slide` offset sideways by the slide change, fading in as it settles.
+    fn shifted<'a>(&self, slide: Element<'a, Message>) -> Element<'a, Message> {
+        let shift = self.slides.shift.value;
+        let veil = iced::Color {
+            a: (shift.abs() / SHIFT).clamp(0.0, 1.0) * 0.85,
+            ..self.notch_fill()
+        };
+        let moved = container(slide)
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .padding(Padding {
+                left: shift.max(0.0),
+                right: (-shift).max(0.0),
+                ..Padding::ZERO
+            });
+        let cover = container(Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_: &iced::Theme| container::Style {
+                background: Some(veil.into()),
+                ..Default::default()
+            });
+        container(iced::widget::stack![moved, cover])
+            .height(Length::Fill)
+            .clip(true)
             .into()
     }
 
@@ -304,11 +418,13 @@ impl Island {
             );
         }
         let weather: Element<'_, Message> = if !self.config.weather {
-            button(text("Show the weather").size(12).color(t.muted_foreground))
-                .padding([4, 8])
-                .style(style::btn(t, Variant::Ghost))
-                .on_press(Message::Slides(Action::SetWeather(true)))
-                .into()
+            self.pressable(
+                button(text("Show the weather").size(12).color(t.muted_foreground)).padding([4, 8]),
+                Variant::Ghost,
+                style::RADIUS,
+            )
+            .on_press(Message::Slides(Action::SetWeather(true)))
+            .into()
         } else if let Some((reading, _)) = self.slides.weather {
             let (label, symbol) = weather::describe(reading.code, reading.day);
             let city = self
@@ -318,7 +434,7 @@ impl Island {
                 .map_or("", |p| p.city.as_str());
             column![
                 row![
-                    text(symbol).size(26),
+                    text(symbol).size(28).font(WEATHER_FONT),
                     text(reading.degrees(self.config.weather_fahrenheit))
                         .size(30)
                         .font(MEDIUM),
@@ -326,9 +442,9 @@ impl Island {
                 .spacing(6)
                 .align_y(Alignment::Center),
                 text(label).size(12),
-                text(city).size(12).color(t.muted_foreground),
+                ellipsis(city).size(12.0).color(t.muted_foreground),
             ]
-            .align_x(Alignment::End)
+            .align_x(Alignment::Center)
             .spacing(1)
             .into()
         } else if !self.slides.weather_error.is_empty() {
@@ -336,12 +452,14 @@ impl Island {
                 text(super::fit_line(&self.slides.weather_error, 28).into_owned())
                     .size(12)
                     .color(t.muted_foreground),
-                button(text("Try again").size(12))
-                    .padding([3, 8])
-                    .style(style::btn(t, Variant::Ghost))
-                    .on_press(Message::Slides(Action::RefreshLocation)),
+                self.pressable(
+                    button(text("Try again").size(12)).padding([3, 8]),
+                    Variant::Ghost,
+                    style::RADIUS,
+                )
+                .on_press(Message::Slides(Action::RefreshLocation)),
             ]
-            .align_x(Alignment::End)
+            .align_x(Alignment::Center)
             .into()
         } else {
             text("Checking the weather…")
@@ -349,23 +467,22 @@ impl Island {
                 .color(t.muted_foreground)
                 .into()
         };
-        let surface = style::notch_surface(self.light());
+        let surface = self.surface();
         let clock = container(left)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(12)
-            .style(style::card(t, surface));
+            .padding(14)
+            .style(style::tile(surface, TILE_RADIUS));
         let weather = container(weather)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(12)
-            .style(style::card(t, surface));
+            .center(Length::Fill)
+            .padding(14)
+            .style(style::tile(surface, TILE_RADIUS));
         row![clock, weather].spacing(8).height(Length::Fill).into()
     }
 
     fn music_slide(&self) -> Element<'_, Message> {
         let t = self.tokens();
-        self.media_row().unwrap_or_else(|| {
+        self.music_card().unwrap_or_else(|| {
             container(
                 text(
                     "Nothing is playing. Music from Spotify, a browser or any app that shows in \
@@ -375,41 +492,44 @@ impl Island {
                 .color(t.muted_foreground),
             )
             .width(Length::Fill)
-            .padding(12)
-            .style(style::card(t, style::notch_surface(self.light())))
+            .padding(14)
+            .style(style::tile(self.surface(), TILE_RADIUS))
             .into()
         })
     }
 
     fn controls_slide(&self) -> Element<'_, Message> {
         let mut t = self.tokens();
-        t.secondary = style::notch_surface(self.light());
-        let tile = |icon: Icon, label: String, on: bool, message: Message| {
-            let glyph: Element<'_, Message> = if self.icons_ready {
-                text(icon.codepoint().to_string())
-                    .font(icons::FONT)
-                    .size(18)
-                    .into()
-            } else {
-                Space::new().height(18).into()
-            };
-            button(
-                column![glyph, text(label).size(11).wrapping(text::Wrapping::None)]
-                    .spacing(6)
-                    .align_x(Alignment::Center)
-                    .width(Length::Fill),
-            )
-            .padding([10, 4])
-            .width(Length::Fill)
-            .style(style::btn(
-                t,
-                if on {
-                    Variant::Primary
+        t.secondary = self.surface();
+        let tile_at =
+            |icon: Icon, label: String, on: bool, message: Message, scale: Option<f32>| {
+                let glyph: Element<'_, Message> = if self.icons_ready {
+                    super::icon_glyph(icon, 18.0, scale)
                 } else {
-                    Variant::Secondary
-                },
-            ))
-            .on_press(message)
+                    Space::new().height(18).into()
+                };
+                let tile = button(
+                    column![glyph, text(label).size(11).wrapping(text::Wrapping::None)]
+                        .spacing(6)
+                        .align_x(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .padding([12, 4])
+                .width(Length::Fill)
+                .style(style::btn_calm(
+                    t,
+                    if on {
+                        Variant::Primary
+                    } else {
+                        Variant::Secondary
+                    },
+                    TILE_RADIUS,
+                ))
+                .on_press(message);
+                self.glow(tile, TILE_RADIUS)
+            };
+        let tile = |icon: Icon, label: String, on: bool, message: Message| {
+            tile_at(icon, label, on, message, None)
         };
         let focusing = self
             .companion
@@ -448,7 +568,14 @@ impl Island {
         } else {
             (Icon::Sun, "Light")
         };
-        let theme = tile(theme_icon, theme_label.into(), false, Message::Theme);
+        // The sun and moon shrink and swap halfway through the crossfade, then grow back.
+        let theme = tile_at(
+            theme_icon,
+            theme_label.into(),
+            false,
+            Message::Theme,
+            Some(self.theme_pop()),
+        );
         let settings = tile(
             Icon::SlidersHorizontal,
             "Settings".into(),
@@ -473,7 +600,7 @@ impl Island {
     pub(super) fn weather_settings(&self) -> Element<'_, Message> {
         let t = self.tokens();
         let mut section = column![
-            iced::widget::toggler(self.config.weather)
+            self.switch(self.config.weather)
                 .label("Weather on the notch")
                 .on_toggle(|on| Message::Slides(Action::SetWeather(on))),
             text(
@@ -499,7 +626,7 @@ impl Island {
                     });
             section = section
                 .push(
-                    iced::widget::toggler(self.config.weather_fahrenheit)
+                    self.switch(self.config.weather_fahrenheit)
                         .label("Fahrenheit")
                         .on_toggle(|on| Message::Slides(Action::SetFahrenheit(on))),
                 )
@@ -507,13 +634,15 @@ impl Island {
                     row![
                         text(format!("Location: {place}")).size(13),
                         Space::new().width(Length::Fill),
-                        button(text("Refresh location").size(12))
-                            .padding([4, 10])
-                            .style(style::btn(t, Variant::Outline))
-                            .on_press_maybe(
-                                (!self.slides.weather_busy)
-                                    .then_some(Message::Slides(Action::RefreshLocation))
-                            ),
+                        self.pressable(
+                            button(text("Refresh location").size(12)).padding([4, 10]),
+                            Variant::Outline,
+                            style::RADIUS,
+                        )
+                        .on_press_maybe(
+                            (!self.slides.weather_busy)
+                                .then_some(Message::Slides(Action::RefreshLocation))
+                        ),
                     ]
                     .align_y(Alignment::Center),
                 );

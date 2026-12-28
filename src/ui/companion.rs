@@ -8,7 +8,7 @@ use super::{Island, Message, field, live::Notice};
 use crate::{
     icons::Icon,
     platform,
-    style::{MEDIUM, Variant},
+    style::{self, MEDIUM, Variant},
 };
 use bloop::companion::{self, Change, Command, Data, Task as Todo};
 use iced::{
@@ -370,11 +370,14 @@ impl Island {
         let id = task.id;
         let done = task.done;
         let mut line = row![
-            checkbox(task.done)
-                .label(task.text.as_str())
-                .text_size(14)
-                .on_toggle(move |on| Message::Companion(Action::Apply(Change::SetDone(id, on))))
-                .width(Length::Fill),
+            self.glow(
+                checkbox(task.done)
+                    .label(task.text.as_str())
+                    .text_size(14)
+                    .on_toggle(move |on| Message::Companion(Action::Apply(Change::SetDone(id, on))))
+                    .width(Length::Fill),
+                style::RADIUS,
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -469,13 +472,16 @@ impl Island {
             };
             habits = habits.push(
                 row![
-                    checkbox(habit.done_today)
-                        .label(habit.name.as_str())
-                        .text_size(14)
-                        .on_toggle(move |_| {
-                            Message::Companion(Action::Apply(Change::ToggleHabit(id)))
-                        })
-                        .width(Length::Fill),
+                    self.glow(
+                        checkbox(habit.done_today)
+                            .label(habit.name.as_str())
+                            .text_size(14)
+                            .on_toggle(move |_| {
+                                Message::Companion(Action::Apply(Change::ToggleHabit(id)))
+                            })
+                            .width(Length::Fill),
+                        style::RADIUS,
+                    ),
                     text(streak).size(12).color(t.muted_foreground),
                     self.icon_action(
                         Icon::Trash,

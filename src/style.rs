@@ -7,14 +7,45 @@ use iced::{
 };
 
 pub const REGULAR: Font = Font {
-    family: Family::Name("Segoe UI"),
+    family: Family::Name("Segoe UI Variable"),
     ..Font::DEFAULT
 };
 pub const MEDIUM: Font = Font {
-    family: Family::Name("Segoe UI"),
+    family: Family::Name("Segoe UI Variable"),
     weight: Weight::Semibold,
     ..Font::DEFAULT
 };
+
+/// Lets the text engine use the interface font's heavier weights. Segoe UI Variable is one
+/// file listed at weight 400, and the engine takes the named family only at an exact weight,
+/// so semibold and bold would fall back to Segoe UI. Listing the same file again at those
+/// weights is enough: the engine sets the font's weight axis from the weight asked for.
+/// Call before any text is laid out. Does nothing without the font (Windows 10, Linux).
+pub fn load_weights() {
+    use iced::advanced::graphics::text::{cosmic_text::Weight, font_system};
+    let Family::Name(family) = REGULAR.family else {
+        return;
+    };
+    let Ok(mut fonts) = font_system().write() else {
+        return;
+    };
+    let db = fonts.raw().db_mut();
+    let faces: Vec<_> = db
+        .faces()
+        .filter(|face| face.families.iter().any(|(name, _)| name == family))
+        .cloned()
+        .collect();
+    let Some(regular) = faces.iter().find(|face| face.weight == Weight::NORMAL) else {
+        return;
+    };
+    for weight in [Weight::SEMIBOLD, Weight::BOLD] {
+        if !faces.iter().any(|face| face.weight == weight) {
+            let mut face = regular.clone();
+            face.weight = weight;
+            db.push_face_info(face);
+        }
+    }
+}
 
 /// Corner radius used by shadcn `rounded-md` controls.
 pub const RADIUS: f32 = 8.0;
@@ -84,7 +115,43 @@ impl Tokens {
     }
 }
 
-fn mix(a: Color, b: Color, t: f32) -> Color {
+impl Tokens {
+    /// Every token blended from `a` (at 0) to `b` (at 1), for the theme crossfade.
+    /// The ends return `a` and `b` exactly, so a settled theme draws today's colours.
+    pub fn lerp(a: Self, b: Self, t: f32) -> Self {
+        if t <= 0.0 {
+            return a;
+        }
+        if t >= 1.0 {
+            return b;
+        }
+        Self {
+            background: mix(a.background, b.background, t),
+            foreground: mix(a.foreground, b.foreground, t),
+            muted_foreground: mix(a.muted_foreground, b.muted_foreground, t),
+            border: mix(a.border, b.border, t),
+            ring: mix(a.ring, b.ring, t),
+            primary: mix(a.primary, b.primary, t),
+            primary_foreground: mix(a.primary_foreground, b.primary_foreground, t),
+            secondary: mix(a.secondary, b.secondary, t),
+            accent: mix(a.accent, b.accent, t),
+            destructive: mix(a.destructive, b.destructive, t),
+        }
+    }
+}
+
+/// `a` blended toward `b` by `t`; `t` of 0 and 1 give `a` and `b` exactly.
+pub fn blend(a: Color, b: Color, t: f32) -> Color {
+    if t <= 0.0 {
+        a
+    } else if t >= 1.0 {
+        b
+    } else {
+        mix(a, b, t)
+    }
+}
+
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
     Color::from_rgba(
         a.r + (b.r - a.r) * t,
         a.g + (b.g - a.g) * t,
@@ -198,6 +265,18 @@ pub fn input(t: Tokens) -> impl Fn(&Theme, text_input::Status) -> text_input::St
     }
 }
 
+/// `input` whose border stays at rest when focused: [`crate::ui`]'s focus ring fades the
+/// ring colour in over it instead.
+pub fn input_calm(t: Tokens) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |theme, status| {
+        let status = match status {
+            text_input::Status::Focused { .. } => text_input::Status::Active,
+            other => other,
+        };
+        input(t)(theme, status)
+    }
+}
+
 /// A text input without chrome, used inside the composer card.
 pub fn bare_input(t: Tokens) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |theme, status| text_input::Style {
@@ -223,16 +302,24 @@ pub fn editor(t: Tokens) -> impl Fn(&Theme, text_editor::Status) -> text_editor:
     }
 }
 
+/// `editor` whose border stays at rest when focused, for a fading focus ring.
+pub fn editor_calm(t: Tokens) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |theme, status| {
+        let status = match status {
+            text_editor::Status::Focused { .. } => text_editor::Status::Active,
+            other => other,
+        };
+        editor(t)(theme, status)
+    }
+}
+
 pub fn select(t: Tokens) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
     move |_, status| pick_list::Style {
         text_color: t.foreground,
         placeholder_color: t.muted_foreground,
         handle_color: t.muted_foreground,
-        background: Background::Color(if matches!(status, pick_list::Status::Hovered) {
-            fade(t.accent, 0.6)
-        } else {
-            Color::TRANSPARENT
-        }),
+        // The hover is a fading glow around the select (see `ui::glow`), not a jump.
+        background: Background::Color(Color::TRANSPARENT),
         border: border(
             if matches!(status, pick_list::Status::Opened { .. }) {
                 t.ring
@@ -285,6 +372,77 @@ pub fn notch_surface(light: bool) -> Color {
     hex(if light { 0xf5f5f5 } else { 0x151517 })
 }
 
+/// A borderless rounded surface inside the notch, like the island's own tiles.
+pub fn tile(fill: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(fill.into()),
+        border: Border {
+            radius: radius.into(),
+            ..Border::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// `btn` that keeps its resting look under the pointer, for buttons inside a glow
+/// (`ui::glow`), which animates the hover and press instead. Disabled still dims.
+pub fn btn_calm(
+    t: Tokens,
+    variant: Variant,
+    radius: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let base = btn(t, variant);
+    move |theme, status| {
+        let status = match status {
+            button::Status::Hovered | button::Status::Pressed => button::Status::Active,
+            other => other,
+        };
+        let mut style = base(theme, status);
+        style.border.radius = radius.into();
+        style
+    }
+}
+
+/// A slim rounded slider for the notch: a thin `fill` up to the value over a `rail`, no
+/// knob at rest; under the pointer the rail thickens and a small knob appears.
+pub fn slim_slider(
+    fill: Color,
+    rail: Color,
+) -> impl Fn(&Theme, iced::widget::slider::Status) -> iced::widget::slider::Style {
+    use iced::widget::slider;
+    move |_, status| {
+        let (width, knob) = match status {
+            slider::Status::Active => (4.0, 0.0),
+            slider::Status::Hovered => (6.0, 5.0),
+            slider::Status::Dragged => (6.0, 6.0),
+        };
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (fill.into(), rail.into()),
+                width,
+                border: Border {
+                    radius: (width / 2.0).into(),
+                    ..Border::default()
+                },
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle { radius: knob },
+                background: fill.into(),
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            },
+        }
+    }
+}
+
+/// The raised fill behind the selected tab: a step brighter than [`notch_surface`].
+pub fn notch_raised(light: bool) -> Color {
+    hex(if light { 0xffffff } else { 0x2a2a2d })
+}
+
+/// Corner radius of [`card`].
+pub const CARD_RADIUS: f32 = 12.0;
+
 /// A shadcn card / alert surface.
 pub fn card(t: Tokens, fill: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
@@ -292,7 +450,7 @@ pub fn card(t: Tokens, fill: Color) -> impl Fn(&Theme) -> container::Style {
         border: Border {
             color: t.border,
             width: 1.0,
-            radius: 12.0.into(),
+            radius: CARD_RADIUS.into(),
         },
         ..Default::default()
     }
@@ -311,13 +469,48 @@ pub fn badge(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// A filled, borderless capsule for the notch's chips (model, context), on `fill`
+/// (normally the notch surface).
+pub fn chip(t: Tokens, fill: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(t.muted_foreground),
+        background: Some(fill.into()),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// [`select`] as a filled capsule, for menus inside the notch.
+pub fn chip_select(
+    t: Tokens,
+    fill: Color,
+) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
+    move |_, status| pick_list::Style {
+        text_color: t.muted_foreground,
+        placeholder_color: t.muted_foreground,
+        handle_color: t.muted_foreground,
+        background: Background::Color(if matches!(status, pick_list::Status::Hovered) {
+            mix(fill, t.foreground, 0.06)
+        } else {
+            fill
+        }),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+    }
+}
+
 /// Filled chat bubble for the user's own messages.
 pub fn bubble(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(t.secondary.into()),
         text_color: Some(t.foreground),
         border: Border {
-            radius: 14.0.into(),
+            radius: 18.0.into(),
             ..Border::default()
         },
         ..Default::default()
@@ -335,6 +528,74 @@ pub fn separator(t: Tokens) -> impl Fn(&Theme) -> container::Style {
 mod tests {
     use super::*;
     use bloop::config::Accent;
+
+    /// Iced matches the family in the font file itself, not the "Segoe UI Variable Text"
+    /// alias Windows shows, and an unknown name falls back without a word.
+    #[cfg(windows)]
+    #[test]
+    fn the_interface_font_is_one_windows_11_has() {
+        if !std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
+            return; // Windows 10 falls back to Segoe UI.
+        }
+        use iced::advanced::graphics::text::cosmic_text::{
+            Attrs, Buffer, Family as Name, Metrics, Shaping, Weight as Thickness,
+        };
+        load_weights();
+        load_weights(); // Again adds nothing.
+        // Shape real words: a family can be installed and still lose to a fallback.
+        // The lock is let go before any assert, so a failure can't poison other tests.
+        let used: Vec<(u16, String)> = {
+            let mut fonts = iced::advanced::graphics::text::font_system()
+                .write()
+                .unwrap();
+            let fonts = fonts.raw();
+            let mut used = Vec::new();
+            for (font, weight) in [(REGULAR, 400), (MEDIUM, 600), (REGULAR, 700)] {
+                let Family::Name(wanted) = font.family else {
+                    panic!("a named family");
+                };
+                let attrs = Attrs::new()
+                    .family(Name::Name(wanted))
+                    .weight(Thickness(weight));
+                let mut buffer = Buffer::new(fonts, Metrics::new(14.0, 18.0));
+                buffer.set_text(fonts, "Settings", &attrs, Shaping::Advanced, None);
+                buffer.shape_until_scroll(fonts, false);
+                let ids: Vec<_> = buffer
+                    .layout_runs()
+                    .flat_map(|run| run.glyphs.iter().map(|g| g.font_id))
+                    .collect();
+                assert!(!ids.is_empty());
+                for id in ids {
+                    let face = fonts.db().face(id).unwrap();
+                    used.push((weight, face.families[0].0.clone()));
+                }
+            }
+            let listed = fonts
+                .db()
+                .faces()
+                .filter(|face| face.families[0].0 == "Segoe UI Variable")
+                .count();
+            assert_eq!(listed, 3, "regular, semibold and bold, once each");
+            used
+        };
+        for (weight, family) in used {
+            assert_eq!(family, "Segoe UI Variable", "at weight {weight}");
+        }
+    }
+
+    #[test]
+    fn lerp_ends_are_the_themes() {
+        let (dark, light) = (Tokens::new(false), Tokens::new(true));
+        assert_eq!(Tokens::lerp(dark, light, 0.0), dark);
+        assert_eq!(Tokens::lerp(dark, light, 1.0), light);
+        assert_eq!(Tokens::lerp(dark, light, -0.2), dark);
+        assert_eq!(Tokens::lerp(dark, light, 1.3), light);
+        let mid = Tokens::lerp(dark, light, 0.5);
+        assert!(mid.background.r > dark.background.r && mid.background.r < light.background.r);
+        assert!(mid.foreground.r < dark.foreground.r && mid.foreground.r > light.foreground.r);
+        assert_eq!(blend(Color::BLACK, Color::WHITE, 1.0), Color::WHITE);
+        assert_eq!(blend(Color::BLACK, Color::WHITE, 0.0), Color::BLACK);
+    }
 
     #[test]
     fn accent_neutral_is_today() {

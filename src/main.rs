@@ -43,6 +43,7 @@ fn main() {
 }
 
 fn run(launch: bloop::launch::Launch) -> iced::Result {
+    style::load_weights();
     iced::daemon(
         move || ui::Island::new(launch),
         ui::Island::update,

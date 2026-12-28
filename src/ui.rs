@@ -1,15 +1,24 @@
 mod app_window;
+mod appear;
+use appear::appear;
+mod chat_motion;
 mod chats;
 mod companion;
 mod dashboard;
 mod dictation;
+mod ellipsis;
+mod focus;
+mod glow;
 mod jobs;
 mod live;
 mod media;
 mod onboarding;
+mod page;
 mod rich;
 mod slides;
+mod switch;
 mod talk;
+mod tip;
 mod wake;
 
 pub use chats::ChatAction;
@@ -31,7 +40,7 @@ use bloop::{
     diagnose,
     launch::{Launch, Startup, startup},
     model::{self, Chat, MAX_PROMPT, MAX_TURNS, Turn},
-    motion::{Feel, SizeSpring},
+    motion::{self, Feel, SizeSpring, Spring},
     onboarding::{self as setup, Choice, Detection, Onboarding},
     provider::{self, ChatGptModel, StreamEvent},
     secrets::{self, KeySource},
@@ -150,6 +159,8 @@ pub enum Message {
     ShowDictationSetup,
     /// Media keys and volume from the notch.
     Media(platform::MediaControl),
+    /// Seek drags and the Music slide's position tick.
+    Music(media::Action),
     /// The dictation bubble's window exists; make it a no-activate overlay.
     BubbleOpened(window::Id),
     /// The slides panel: switching slides, opening the chat, the clock and the weather.
@@ -184,6 +195,8 @@ pub enum Message {
     CancelEdit,
     /// Copy a reply's code block (or a whole reply) to the clipboard.
     CopyCode(String),
+    /// A copy's check has shown long enough, unless a newer copy came since.
+    CopyExpired(u64),
     /// A link in a reply was clicked.
     OpenLink(String),
     Provider(Provider),
@@ -316,8 +329,12 @@ pub struct Island {
     reveal: Option<usize>,
     /// The reaction Bloop has once the newest reply has finished typing out.
     after_reveal: Option<Mood>,
-    /// The code block last copied, so its button reads "Copied".
+    /// The code block or reply last copied, so its button shows a check for a moment.
     copied: Option<String>,
+    /// Counts copies, so only the newest one's timer clears the check.
+    copy_generation: u64,
+    /// The chat's micro-animations (send button, bubbles, reply, shake, copy).
+    fx: chat_motion::ChatMotion,
     input: String,
     /// The input holds the last prompt for Edit & resend.
     editing: bool,
@@ -375,6 +392,8 @@ pub struct Island {
     test_id: u64,
     /// Drawn notch size; the OS window stays at `canvas_size` and never animates.
     spring: SizeSpring,
+    /// The spring is heading somewhere bigger, so it may overshoot a little.
+    growing: bool,
     /// Previous frame time while the spring moves.
     last_frame: Option<Instant>,
     /// Size and offset the click-through region was last cut for, in whole pixels.
@@ -412,6 +431,8 @@ pub struct Island {
     dictation: dictation::State,
     /// What's playing and the volume, as Windows last reported.
     now_playing: platform::NowPlaying,
+    /// The Music UI's springs, decoded art and seek drag.
+    music: media::Fx,
     /// The open notch's slides (Now, Music, Controls) and which panel is showing.
     slides: slides::State,
     /// Recent notifications and the icon tile each one gets (see `live::Notice`).
@@ -461,7 +482,16 @@ pub struct Island {
     chatgpt_models: Vec<ChatGptModel>,
     /// Windows' app theme, used when the theme follows the system.
     system_light: bool,
+    /// The drawn theme in percent, 0 dark to 100 light. It springs toward the chosen theme
+    /// so colours crossfade on a switch (see [`Island::theme_blend`]).
+    theme_mix: Spring,
 }
+
+/// Stiffness of the theme crossfade: critically damped, it is 95 % there after about
+/// 0.27 s and settles in about 0.43 s.
+const THEME_STIFFNESS: f32 = 300.0;
+/// How small the theme toggle's glyph gets halfway through a switch, where sun and moon swap.
+const THEME_POP: f32 = 0.45;
 
 impl Island {
     pub fn new(launch: Launch) -> (Self, Task<Message>) {
@@ -476,6 +506,8 @@ impl Island {
             reveal: None,
             after_reveal: None,
             copied: None,
+            copy_generation: 0,
+            fx: chat_motion::ChatMotion::default(),
             input: String::new(),
             editing: false,
             recall: None,
@@ -515,6 +547,7 @@ impl Island {
             testing: None,
             test_id: 0,
             spring: SizeSpring::new(SLIVER.width, SLIVER.height),
+            growing: false,
             last_frame: None,
             region: None,
             region_cuts: 0,
@@ -535,6 +568,7 @@ impl Island {
             companion: companion::State::default(),
             dictation: dictation::State::default(),
             now_playing: platform::NowPlaying::default(),
+            music: media::Fx::default(),
             notices: Vec::new(),
             slides: slides::State::default(),
             wake: wake::State::default(),
@@ -570,7 +604,9 @@ impl Island {
             chatgpt_notice: String::new(),
             chatgpt_models: Vec::new(),
             system_light: platform::light_theme_system(),
+            theme_mix: Spring::new(0.0),
         };
+        state.theme_mix = Spring::new(state.theme_goal());
         // The startup load counts as the companion's running operation (see its queue).
         state.companion.running = true;
         let companion_load = companion::load(state.db_path.clone());
@@ -592,12 +628,77 @@ impl Island {
         )
     }
 
-    pub fn light(&self) -> bool {
+    /// The theme chosen right now (Light, Dark, or Windows' when following it).
+    pub fn light_target(&self) -> bool {
         match self.config.theme {
             ThemeChoice::Light => true,
             ThemeChoice::Dark => false,
             ThemeChoice::System => self.system_light,
         }
+    }
+
+    /// Whether the drawn theme is light: it flips halfway through a crossfade, for the
+    /// choices that can't blend (glyphs, the base palette).
+    pub fn light(&self) -> bool {
+        self.theme_blend() >= 0.5
+    }
+
+    /// How light the drawn theme is, 0 dark to 1 light; between them during a switch.
+    pub fn theme_blend(&self) -> f32 {
+        (self.theme_mix.value / 100.0).clamp(0.0, 1.0)
+    }
+
+    fn theme_goal(&self) -> f32 {
+        if self.light_target() { 100.0 } else { 0.0 }
+    }
+
+    /// The theme crossfade still has frames to draw.
+    fn theme_moving(&self) -> bool {
+        self.theme_mix.value != self.theme_mix.target || self.theme_mix.velocity != 0.0
+    }
+
+    /// Points the theme crossfade at the chosen theme after anything that could change it
+    /// (the toggle, Settings, setup, Windows' own switch). Reduce motion jumps there.
+    fn sync_theme(&mut self) {
+        let goal = self.theme_goal();
+        if self.reduce_motion() {
+            if self.theme_mix.value != goal || self.theme_mix.target != goal {
+                self.theme_mix = Spring::new(goal);
+            }
+            return;
+        }
+        if self.theme_mix.target != goal {
+            self.theme_mix.target = goal;
+            // Bloop blinks as the lights change.
+            if self.config.mascot && self.mood() != Mood::Sleepy {
+                self.blink_until = Some(Instant::now() + Duration::from_millis(140));
+            }
+        }
+    }
+
+    /// The notch's inset surface (tabs, tiles, chips), blended with the theme.
+    fn surface(&self) -> iced::Color {
+        style::blend(
+            style::notch_surface(false),
+            style::notch_surface(true),
+            self.theme_blend(),
+        )
+    }
+
+    /// The raised fill behind the selected tab, blended with the theme.
+    fn raised(&self) -> iced::Color {
+        style::blend(
+            style::notch_raised(false),
+            style::notch_raised(true),
+            self.theme_blend(),
+        )
+    }
+
+    /// Scale of the theme toggle's glyph: 1 at rest, dipping to [`THEME_POP`] halfway
+    /// through a switch, where the sun and moon swap.
+    fn theme_pop(&self) -> f32 {
+        let p = self.theme_blend();
+        1.0 - (1.0 - THEME_POP) * 4.0 * p * (1.0 - p)
     }
     pub fn title(&self, id: window::Id) -> String {
         #[cfg(target_os = "linux")]
@@ -628,8 +729,14 @@ impl Island {
         )
     }
 
+    /// The theme's colours, crossfading while the theme switches.
     pub fn tokens(&self) -> Tokens {
-        Tokens::with_accent(self.light(), self.config.accent)
+        let accent = self.config.accent;
+        Tokens::lerp(
+            Tokens::with_accent(false, accent),
+            Tokens::with_accent(true, accent),
+            self.theme_blend(),
+        )
     }
 
     /// What the mascot should be feeling right now.
@@ -853,8 +960,14 @@ impl Island {
                     .map(|_| Message::Slides(slides::Action::Clock)),
             );
         }
-        if self.animating() {
-            // Redraw-synced frames, only while the notch is moving.
+        if self.progress_ticking() {
+            events.push(
+                iced::time::every(media::PROGRESS_TICK)
+                    .map(|_| Message::Music(media::Action::Tick)),
+            );
+        }
+        if self.moving() {
+            // Redraw-synced frames, only while the notch or its tabs move.
             events.push(window::frames().map(Message::Frame));
         }
         // The voice overlay animates Bloop whatever the notch is doing.
@@ -877,6 +990,24 @@ impl Island {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.sync_theme();
+        self.sync_chat_motion();
+        task
+    }
+
+    /// Points the send button's spring at what the composer now shows; under reduce
+    /// motion every chat effect is at its end at once, so no frame is ever asked for.
+    fn sync_chat_motion(&mut self) {
+        let stop = self.request.is_some();
+        let shown = stop || !self.input.trim().is_empty() || self.attachment.is_some();
+        self.fx.set_send(shown, stop);
+        if self.reduce_motion() {
+            self.fx.snap();
+        }
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         if self.quitting
             && !matches!(
                 message,
@@ -899,6 +1030,9 @@ impl Island {
                 | Message::Deadline(_)
                 | Message::FullscreenPoll
                 | Message::Focus(..)
+                | Message::Music(media::Action::Tick)
+                // Players report on their own, some every few seconds.
+                | Message::Platform(platform::Event::Media(_))
         ) {
             self.last_activity = Instant::now();
             self.now = self.last_activity;
@@ -914,10 +1048,16 @@ impl Island {
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
                 {
-                    self.slides.slide = slide.min(slides::SLIDES - 1);
+                    self.slides.go_to(slide, false);
                     let open = self.present(Event::Shortcut);
                     let panel = self.set_panel(slides::Panel::Slides);
                     return Task::batch([place, open, panel]);
+                }
+                // `BLOOP_DEBUG_SLIDE=chat` opens the chat panel instead.
+                #[cfg(debug_assertions)]
+                if std::env::var("BLOOP_DEBUG_SLIDE").is_ok_and(|v| v == "chat") {
+                    let open = self.present(Event::Shortcut);
+                    return Task::batch([place, open]);
                 }
                 // `BLOOP_DEBUG_TALK=listening|heard|thinking|reply|oops` shows the voice overlay.
                 #[cfg(debug_assertions)]
@@ -960,6 +1100,8 @@ impl Island {
                     Ok(loaded) => {
                         self.config = loaded.config.clone();
                         self.draft_config = loaded.config;
+                        // The saved theme shows at once; only a switch crossfades.
+                        self.theme_mix = Spring::new(self.theme_goal());
                         if let Some(warning) = loaded.warning {
                             self.chats_notice = warning;
                         }
@@ -1022,7 +1164,7 @@ impl Island {
                 platform::Event::Toggle => return self.update(Message::Toggle),
                 platform::Event::Ask => return self.update(Message::AskClipboard),
                 platform::Event::Media(now) => {
-                    self.now_playing = now;
+                    self.media_report(now);
                     // Music playing pauses "Hey bloop" (lyrics aren't requests).
                     self.sync_wake_pause();
                 }
@@ -1067,7 +1209,15 @@ impl Island {
             Message::Cursor(_, true) => return self.present(Event::CursorEntered),
             Message::Cursor(_, false) => return self.present(Event::CursorLeft),
             Message::Focus(_, true) => {}
-            Message::Focus(_, false) => return self.present(Event::FocusLost),
+            Message::Focus(_, false) => {
+                // Debug builds: `BLOOP_DEBUG_PIN=1` keeps a debug-opened notch open, since a
+                // background launch can't take the foreground and would close at once.
+                #[cfg(debug_assertions)]
+                if std::env::var_os("BLOOP_DEBUG_PIN").is_some() {
+                    return Task::none();
+                }
+                return self.present(Event::FocusLost);
+            }
             Message::OpenWindow => {
                 let day = self.refresh_companion_day();
                 return Task::batch([self.open_app_window(), day]);
@@ -1148,7 +1298,7 @@ impl Island {
                 return self.update_region();
             }
             Message::Frame(now) => {
-                if !self.animating() {
+                if !self.moving() {
                     self.last_frame = None;
                     return Task::none();
                 }
@@ -1157,9 +1307,35 @@ impl Island {
                 });
                 self.last_frame = Some(now);
                 if self.reduce_motion() {
+                    self.slides.snap();
+                    self.music.snap();
+                    self.theme_mix.snap();
+                    self.fx.snap();
+                } else {
+                    self.slides.step(dt);
+                    self.music.step(dt);
+                    self.theme_mix.step(THEME_STIFFNESS, motion::CRITICAL, dt);
+                    self.fx.step(dt);
+                }
+                if !self.animating() {
+                    if !self.slides.moving()
+                        && !self.music.moving()
+                        && !self.theme_moving()
+                        && !self.fx.moving()
+                    {
+                        self.last_frame = None;
+                    }
+                    return Task::none();
+                }
+                if self.reduce_motion() {
                     self.spring.snap();
                 } else {
-                    self.spring.step(self.config.motion.stiffness(), dt);
+                    let zeta = if self.growing {
+                        self.config.motion.bounce()
+                    } else {
+                        motion::CRITICAL
+                    };
+                    self.spring.step(self.config.motion.stiffness(), zeta, dt);
                 }
                 if std::env::var_os("BLOOP_FRAME_LOG").is_some() {
                     self.frame_log.push(dt);
@@ -1240,7 +1416,10 @@ impl Island {
                 let Some(prompt) = self.turns.last().map(|t| t.user.clone()) else {
                     return Task::none();
                 };
-                return self.send_prompt(prompt, true);
+                let task = self.send_prompt(prompt, true);
+                // The same words again: the bubble stays put; only the new reply rises.
+                self.fx.bubble = None;
+                return task;
             }
             Message::EditLast => {
                 if self.request.is_some() || self.loading {
@@ -1262,11 +1441,16 @@ impl Island {
                     if let Some(turn) = self.turns.last_mut() {
                         turn.assistant.push_str(&delta);
                     }
+                    let started = self.shown_last().is_empty();
                     if self.reveal == Some(0) {
                         // Show the first characters straight away; ticks type out the rest.
                         self.advance_reveal();
                     }
                     self.sync_replies();
+                    if started && !self.shown_last().is_empty() && !self.reduce_motion() {
+                        self.fx
+                            .reply_started(self.chat.id, self.turns.len().saturating_sub(1));
+                    }
                     return self.scroll();
                 }
             }
@@ -1291,6 +1475,7 @@ impl Island {
                         self.status = error;
                         self.finish_reveal();
                         self.react(Mood::Mad, 2.0);
+                        self.shake_last();
                         let failed = self.notify(live::Notice::Error, "Reply failed".into());
                         presence = Task::batch([presence, failed]);
                     }
@@ -1301,8 +1486,25 @@ impl Island {
             }
             Message::Chunk(..) | Message::Finished(..) => {}
             Message::CopyCode(code) => {
+                if self.copied.as_deref() != Some(code.as_str()) && !self.reduce_motion() {
+                    self.fx.copy_swapped(&code);
+                }
                 self.copied = Some(code.clone());
-                return iced::clipboard::write(code);
+                self.copy_generation += 1;
+                let generation = self.copy_generation;
+                let expire =
+                    Task::perform(async { tokio::time::sleep(COPIED_FOR).await }, move |()| {
+                        Message::CopyExpired(generation)
+                    });
+                return Task::batch([iced::clipboard::write(code), expire]);
+            }
+            Message::CopyExpired(generation) => {
+                if generation == self.copy_generation
+                    && let Some(copied) = self.copied.take()
+                    && !self.reduce_motion()
+                {
+                    self.fx.copy_swapped(&copied);
+                }
             }
             Message::OpenLink(url) => {
                 if let Err(error) = platform::open_url(&url) {
@@ -1310,6 +1512,9 @@ impl Island {
                 }
             }
             Message::Cancel => {
+                if self.request.is_some() {
+                    self.shake_last();
+                }
                 let collapse = self.cancel();
                 self.status = "Stopped. Partial reply kept out of model context.".into();
                 self.react(Mood::Mad, 1.2);
@@ -1500,7 +1705,7 @@ impl Island {
                 if self.loading {
                     return Task::none();
                 }
-                self.config.theme = if self.light() {
+                self.config.theme = if self.light_target() {
                     ThemeChoice::Dark
                 } else {
                     ThemeChoice::Light
@@ -1823,6 +2028,7 @@ impl Island {
             Message::Wake(action) => return self.wake_action(action),
             Message::Talk(action) => return self.talk_action(action),
             Message::Media(control) => return self.media_control(control),
+            Message::Music(action) => return self.music_action(action),
             Message::BubbleOpened(id) => return self.bubble_opened(id),
             Message::Slides(action) => return self.slides_action(action),
             Message::ShowDictationSetup => {
@@ -2035,6 +2241,8 @@ impl Island {
         };
         self.opening = None;
         self.turns.clear();
+        // Nothing from the last chat plays on in this one.
+        self.fx.forget();
         self.recall = None;
         self.replies.clear();
         self.finish_reveal();
@@ -2153,7 +2361,10 @@ impl Island {
         }
         self.reveal = (!self.reduce_motion()).then_some(0);
         self.sync_replies();
-        self.input.clear();
+        let typed = std::mem::take(&mut self.input);
+        if !self.reduce_motion() {
+            self.fx.sent(self.chat.id, self.turns.len() - 1, typed);
+        }
         self.status.clear();
         self.opening = None;
         self.touch_chat();
@@ -2301,6 +2512,7 @@ impl Island {
     /// window work: size animation, hide/show, and focus.
     fn present_at(&mut self, event: Event, now: Instant) -> Task<Message> {
         let (state_before, shape_before) = (self.presence.state(), self.presence.shape());
+        let swell_before = self.swell();
         let target = if event == Event::Shortcut {
             platform::Target::Active
         } else {
@@ -2317,6 +2529,13 @@ impl Island {
         if state == State::Open && state_before != State::Open {
             self.slides.panel = panel;
         }
+        if state_before == State::Open && state != State::Open {
+            // The slider goes with the panel, so its release would never come.
+            self.music.seeking = None;
+        }
+        // Peek and Hover share the pill's shape, but only the pill under the pointer swells,
+        // and it settles back as soon as the pointer leaves.
+        let swell_changed = self.swell() != swell_before;
         let mut tasks = Vec::new();
         if state == State::Open && state_before != State::Open {
             // The Now slide's weather, if it is stale.
@@ -2332,8 +2551,8 @@ impl Island {
                 controller.media(platform::MediaControl::Refresh);
             }
         }
-        if shape != shape_before {
-            if shape_before == Shape::Sliver {
+        if shape != shape_before || swell_changed {
+            if shape != shape_before && shape_before == Shape::Sliver {
                 // Coming out of the sliver: pick up resolution, scaling or taskbar changes.
                 tasks.push(self.place_window(target));
             }
@@ -2370,7 +2589,9 @@ impl Island {
     /// Drawn notch size right now.
     pub fn size(&self) -> Size {
         let (w, h) = self.spring.size();
-        Size::new(w, h)
+        // An overshoot never reaches past the window.
+        let canvas = self.canvas_size();
+        Size::new(w.min(canvas.width), h.min(canvas.height))
     }
 
     /// Notch size for each presence shape, from the notch width setting.
@@ -2393,11 +2614,41 @@ impl Island {
         Size::new(w, h)
     }
 
+    /// Where the spring takes the notch for `shape`: [`Self::size_for`], swollen a little
+    /// while the pointer rests on the pill.
+    fn target_size(&self, shape: Shape) -> Size {
+        let size = self.size_for(shape);
+        let (w, h) = self.swell();
+        Size::new(size.width + 2.0 * w, size.height + h)
+    }
+
+    /// How far the hovered pill grows on each side and downward, or nothing.
+    fn swell(&self) -> (f32, f32) {
+        if self.presence.state() == State::Hover && self.presence.inside() {
+            (HOVER_SWELL.width / 2.0, HOVER_SWELL.height)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Extra left, right and bottom padding for the pill's content while it swells, so the
+    /// words stay put: the pill grows on both sides when centred and only inward at an
+    /// edge.
+    fn swell_padding(&self) -> (f32, f32, f32) {
+        let (side, below) = self.swell();
+        let (left, right) = match self.config.notch_position {
+            NotchPosition::Centre => (side, side),
+            NotchPosition::Left => (0.0, 2.0 * side),
+            NotchPosition::Right => (2.0 * side, 0.0),
+        };
+        (left, right, below)
+    }
+
     /// The fixed window: big enough for the open panel.
     pub fn canvas_size(&self) -> Size {
         // Always the widest panel: width changes then never resize the window, so the notch
         // stays inside it while it animates to the new width.
-        let (w, h) = NotchWidth::L.panel();
+        let (w, h) = full_canvas();
         Size::new(w, canvas_height(h, self.work_height))
     }
 
@@ -2415,7 +2666,7 @@ impl Island {
     /// text and controls never re-flow while the notch grows. The window region (cut to
     /// the drawn outline) hides whatever is outside the notch.
     pub fn content_rect(&self) -> iced::Rectangle {
-        let size = self.size_for(self.presence.shape());
+        let size = self.target_size(self.presence.shape());
         iced::Rectangle::new(iced::Point::new(self.x_in_canvas(size.width), 0.0), size)
     }
 
@@ -2427,6 +2678,16 @@ impl Island {
 
     pub fn animating(&self) -> bool {
         !self.spring.settled()
+    }
+
+    /// Something drawn needs redraw-synced frames: the notch itself, the slides' tabs or
+    /// the Music controls' springs, a theme crossfade or the chat's micro-animations.
+    fn moving(&self) -> bool {
+        self.animating()
+            || self.slides.moving()
+            || self.music.moving()
+            || self.theme_moving()
+            || self.fx.moving()
     }
 
     fn reduce_motion(&self) -> bool {
@@ -2592,7 +2853,9 @@ impl Island {
         if !self.animating() {
             self.last_frame = Some(now);
         }
-        let target = self.size_for(shape);
+        let target = self.target_size(shape);
+        let (w, h) = self.spring.size();
+        self.growing = target.width * target.height > w * h;
         self.spring.set_target(target.width, target.height);
         if self.reduce_motion() {
             self.spring.snap();
@@ -2607,7 +2870,7 @@ impl Island {
         // The full-height canvas: the platform cuts it to the work area of whichever monitor
         // the notch lands on and reports that height back, so the window and `canvas_size`
         // agree after a move between monitors of different height or scale.
-        let (w, h) = NotchWidth::L.panel();
+        let (w, h) = full_canvas();
         let canvas = Size::new(w, h);
         let position = self.config.notch_position;
         self.region = None;
@@ -2677,9 +2940,10 @@ impl Island {
         }
     }
 
+    /// Grows from the pill's round ends to the island's generous open corners.
     fn corner_radius(&self) -> f32 {
         let height = self.size().height;
-        (15.0 + (height - 40.0).clamp(0.0, 80.0) * 0.1).min(height / 2.0)
+        (15.0 + (height - 40.0).clamp(0.0, 120.0) * 0.18).min(height / 2.0)
     }
 
     /// Shoulders shrink with the notch so the 5 px sliver keeps its silhouette.
@@ -2705,10 +2969,29 @@ impl Island {
         self.scroll()
     }
 
-    fn button<'a>(&self, label: &'a str, variant: Variant) -> button::Button<'a, Message> {
-        button(text(label).size(13).font(MEDIUM))
-            .padding([7, 12])
-            .style(style::btn(self.tokens(), variant))
+    fn button<'a>(&self, label: &'a str, variant: Variant) -> glow::Pressable<'a, Message> {
+        self.pressable(
+            button(text(label).size(13).font(MEDIUM)).padding([7, 12]),
+            variant,
+            style::RADIUS,
+        )
+    }
+
+    /// `button` in the resting look of `variant`, with the animated hover and press of its
+    /// tint (see [`glow`]).
+    fn pressable<'a>(
+        &self,
+        button: button::Button<'a, Message>,
+        variant: Variant,
+        radius: f32,
+    ) -> glow::Pressable<'a, Message> {
+        let t = self.tokens();
+        glow::Pressable::new(
+            button.style(style::btn_calm(t, variant, radius)),
+            radius,
+            glow::Tint::for_variant(t, variant),
+            !self.reduce_motion(),
+        )
     }
 
     /// A ghost button showing `icon` with a tooltip, or `word` until the icon font loads.
@@ -2732,23 +3015,53 @@ impl Island {
         variant: Variant,
         message: Option<Message>,
     ) -> Element<'a, Message> {
-        let t = self.tokens();
+        self.icon_action_scaled(icon, word, tip, variant, message, None)
+    }
+
+    /// [`Island::icon_action`] with the glyph drawn at `scale` inside a fixed box.
+    fn icon_action_scaled<'a>(
+        &self,
+        icon: Icon,
+        word: &'a str,
+        tip: &'a str,
+        variant: Variant,
+        message: Option<Message>,
+        scale: Option<f32>,
+    ) -> Element<'a, Message> {
         let (label, padding): (Element<'a, Message>, [u16; 2]) = if self.icons_ready {
-            (
-                text(icon.codepoint().to_string())
-                    .font(icons::FONT)
-                    .size(16)
-                    .into(),
-                [7, 9],
-            )
+            (icon_glyph(icon, 16.0, scale), [7, 9])
         } else {
             (text(word).size(13).font(MEDIUM).into(), [7, 12])
         };
-        let button = button(label)
-            .padding(padding)
-            .style(style::btn(t, variant))
+        // Filled actions (send, stop) are round; ghost ones keep the toolbar's corners.
+        let radius = if matches!(variant, Variant::Ghost) {
+            style::RADIUS
+        } else {
+            999.0
+        };
+        let button = self
+            .pressable(button(label).padding(padding), variant, radius)
             .on_press_maybe(message);
         self.tip(button, tip)
+    }
+
+    /// An on/off switch whose knob slides (see [`switch`]).
+    fn switch<'a>(&self, on: bool) -> switch::Switch<'a, Message> {
+        switch::switch(on, !self.reduce_motion())
+    }
+
+    /// `content` with an animated hover highlight and press dip (see [`glow`]).
+    fn glow<'a>(
+        &self,
+        content: impl Into<Element<'a, Message>>,
+        radius: f32,
+    ) -> Element<'a, Message> {
+        // Dark over the light theme, light over the dark one, blended while it fades.
+        let tint = glow::Tint {
+            color: style::blend(iced::Color::WHITE, iced::Color::BLACK, self.theme_blend()),
+            strength: 1.0,
+        };
+        glow::glow(content, radius, tint, !self.reduce_motion())
     }
 
     /// `content` with `tip` shown below it after a moment's hover.
@@ -2758,16 +3071,18 @@ impl Island {
         tip: &'a str,
     ) -> Element<'a, Message> {
         let t = self.tokens();
-        widget::tooltip(
+        tip::tip(
             content,
-            container(text(tip).size(12))
-                .padding([4, 8])
-                .style(style::card(t, t.background)),
-            widget::tooltip::Position::Bottom,
+            tip,
+            tip::Card {
+                background: t.background,
+                border: t.border,
+                radius: style::CARD_RADIUS,
+            },
+            TOOLTIP_DELAY,
+            TOOLTIP_GAP,
+            !self.reduce_motion(),
         )
-        .gap(TOOLTIP_GAP)
-        .delay(TOOLTIP_DELAY)
-        .into()
     }
 
     fn input<'a>(
@@ -2775,12 +3090,18 @@ impl Island {
         placeholder: &'a str,
         value: &'a str,
         on_input: fn(String) -> Message,
-    ) -> text_input::TextInput<'a, Message> {
-        text_input(placeholder, value)
-            .on_input(on_input)
-            .padding([8, 12])
-            .size(14)
-            .style(style::input(self.tokens()))
+    ) -> focus::RingInput<'a, Message> {
+        let t = self.tokens();
+        focus::RingInput::new(
+            text_input(placeholder, value)
+                .on_input(on_input)
+                .padding([8, 12])
+                .size(14)
+                .style(style::input_calm(t)),
+            t.ring,
+            style::RADIUS,
+            !self.reduce_motion(),
+        )
     }
 
     fn status_line(&self) -> &'static str {
@@ -2810,6 +3131,15 @@ impl Island {
         self.notch_view()
     }
 
+    /// The notch's own fill: black like the bezel in dark mode, blended with the theme.
+    fn notch_fill(&self) -> iced::Color {
+        style::blend(
+            iced::Color::from_rgb8(0, 0, 0),
+            Tokens::new(true).background,
+            self.theme_blend(),
+        )
+    }
+
     fn notch_view(&self) -> Element<'_, Message> {
         let t = self.tokens();
         let shape = self.presence.shape();
@@ -2824,11 +3154,7 @@ impl Island {
         // The expanded layout stays fixed and fades in as both axes make room for it.
         // Compact controls can reappear while the larger shell is still folding away.
         let shown = notch_reveal(shape, rect.size(), target);
-        let background = if self.light() {
-            t.background
-        } else {
-            iced::Color::from_rgb8(3, 3, 3)
-        };
+        let background = self.notch_fill();
         let notch = |fill: iced::Color, outline: Option<iced::Color>| {
             canvas(Notch {
                 fill,
@@ -2844,13 +3170,18 @@ impl Island {
             .width(target_rect.width)
             .height(target_rect.height)
             .padding(Padding {
-                top: 7.0 * (1.0 - shown),
+                top: 12.0 * (1.0 - shown),
                 ..Padding::ZERO
             });
         // Layers over the whole fixed canvas: the notch fill, the content at its final size,
         // then a veil in the notch's own shape that fades the content in, with the light
         // theme's outline drawn last so it stays crisp.
-        let outline = self.light().then_some(t.border);
+        // The light theme's outline fades in and out with the theme.
+        let blend = self.theme_blend();
+        let outline = (blend > 0.0).then_some(iced::Color {
+            a: t.border.a * blend,
+            ..t.border
+        });
         let veil = iced::Color {
             a: 1.0 - shown,
             ..background
@@ -2870,9 +3201,8 @@ impl Island {
     fn panel_content(&self) -> Element<'_, Message> {
         let t = self.tokens();
         let status = self.presence.message().unwrap_or(self.status_line());
-        let poke = button(self.mascot(36.0))
-            .padding(0)
-            .style(style::btn(t, Variant::Bare))
+        let poke = self
+            .pressable(button(self.mascot(36.0)).padding(0), Variant::Bare, 0.0)
             .on_press(Message::PokeMascot);
         let header = row![
             poke,
@@ -2890,7 +3220,14 @@ impl Island {
             (Icon::Sun, "Light", "Light mode")
         };
         let header = header
-            .push(self.icon_button(theme_icon, theme_word, theme_tip, Message::Theme))
+            .push(self.icon_action_scaled(
+                theme_icon,
+                theme_word,
+                theme_tip,
+                Variant::Ghost,
+                Some(Message::Theme),
+                Some(self.theme_pop()),
+            ))
             .push(self.icon_button(
                 Icon::SlidersHorizontal,
                 "Settings",
@@ -2904,16 +3241,11 @@ impl Island {
                 Message::Slides(slides::Action::OpenSlides),
             ))
             .push(self.icon_button(Icon::ChevronUp, "Hide", "Hide", Message::Toggle));
-        let separator = container(Space::new())
-            .width(Length::Fill)
-            .height(1)
-            .style(style::separator(t));
         let mut panel = column![header].spacing(14);
         if let Some(media) = self.media_row() {
             panel = panel.push(media);
         }
         panel
-            .push(separator)
             .push(self.chat_view())
             .padding(Padding {
                 top: 10.0,
@@ -2929,15 +3261,18 @@ impl Island {
     /// wrapping past the pill's bottom.
     fn pill_content(&self) -> Element<'_, Message> {
         let t = self.tokens();
+        // The hovered pill is laid out at its swollen size so all of it takes the click;
+        // the extra padding keeps the words where they were.
+        let (left, right, below) = self.swell_padding();
         if let Some(live) = self.live_pill() {
             return button(live)
                 .on_press(Message::OpenClick)
                 .style(style::btn(t, Variant::Bare))
                 .padding(Padding {
                     top: 3.0,
-                    bottom: 7.0,
-                    left: COMPACT_SHOULDER + 10.0,
-                    right: COMPACT_SHOULDER + 16.0,
+                    bottom: 7.0 + below,
+                    left: COMPACT_SHOULDER + 10.0 + left,
+                    right: COMPACT_SHOULDER + 16.0 + right,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -2971,9 +3306,9 @@ impl Island {
             .style(style::btn(t, Variant::Bare))
             .padding(Padding {
                 top: 5.0,
-                bottom: 9.0,
-                left: COMPACT_SHOULDER + 10.0,
-                right: COMPACT_SHOULDER + 18.0,
+                bottom: 9.0 + below,
+                left: COMPACT_SHOULDER + 10.0 + left,
+                right: COMPACT_SHOULDER + 18.0 + right,
             })
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3028,6 +3363,13 @@ impl Island {
         }
     }
 
+    /// Shakes the newest reply (it failed or was stopped).
+    fn shake_last(&mut self) {
+        if !self.reduce_motion() && !self.turns.is_empty() {
+            self.fx.shake(self.chat.id, self.turns.len() - 1);
+        }
+    }
+
     /// Shows the newest reply in full at once and drops any pending reaction.
     fn finish_reveal(&mut self) {
         self.reveal = None;
@@ -3077,11 +3419,20 @@ impl Island {
                 ));
         }
         let last = self.turns.len().saturating_sub(1);
+        let fill = self.notch_fill();
+        let chat = self.chat.id;
         for (index, turn) in self.turns.iter().enumerate() {
-            let bubble = container(prose(&turn.user).size(14))
-                .padding([8, 12])
-                .max_width(380)
-                .style(style::bubble(t));
+            // A new bubble rises from the composer into the gap below it.
+            let bubble = appear(
+                container(prose(&turn.user).size(14))
+                    .padding([8, 12])
+                    .max_width(380)
+                    .style(style::bubble(t)),
+            )
+            .look(self.fx.bubble_look(chat, index))
+            .anchor(1.0, 1.0)
+            .veil(fill, 18.0)
+            .clip(chat_motion::BUBBLE_RISE);
             let mut label = row![].spacing(8).align_y(Alignment::Center);
             let (mood, since) = self.reply_mood(index);
             if self.config.mascot {
@@ -3114,11 +3465,22 @@ impl Island {
             }
             let shown = self.shown(index);
             let reply: Option<Element<'_, Message>> = match self.replies.get(index) {
-                // Bloop's face (or, without the mascot, "is thinking…") says enough.
+                // Waiting for the first word: typing dots beside Bloop's thinking face.
+                _ if shown.is_empty() && streaming => Some(self.typing_dots()),
                 _ if shown.is_empty() => None,
                 Some(reply) => Some(reply.view(t, self.copied.as_deref(), self.icons_ready)),
                 None => Some(text(shown).size(14).into()),
             };
+            // The reply fades up as it starts; the typewriter grows it from there.
+            let reply = reply.map(|reply| {
+                Element::from(
+                    appear(reply)
+                        .look(self.fx.reply_look(chat, index))
+                        .anchor(0.0, 0.0)
+                        .veil(fill, 0.0)
+                        .clip(chat_motion::REPLY_RISE),
+                )
+            });
             let mut entry = column![label].spacing(4);
             if let Some(reply) = reply {
                 entry = entry.push(reply);
@@ -3126,6 +3488,8 @@ impl Island {
             if let Some(actions) = self.reply_actions(index, turn) {
                 entry = entry.push(actions);
             }
+            // A failed or stopped reply shakes its head.
+            let entry = appear(entry).look(self.fx.shake_look(chat, index));
             history = history
                 .push(row![Space::new().width(Length::Fill), bubble])
                 .push(entry);
@@ -3170,7 +3534,14 @@ impl Island {
                 .align_y(Alignment::Center),
             );
         }
-        let input = text_input("What's on your mind?", &self.input)
+        let ghost = self.fx.ghost();
+        // The placeholder waits until the sent text has lifted away.
+        let placeholder = if ghost.is_some() {
+            ""
+        } else {
+            "What's on your mind?"
+        };
+        let input = text_input(placeholder, &self.input)
             .id("prompt")
             .padding([8, 6])
             .size(14)
@@ -3195,24 +3566,41 @@ impl Island {
                     .then_some(Message::Send),
             )
         };
-        let active = !self.input.is_empty();
+        let surface = self.surface();
+        // The send button springs in once there is something to send, and pops into Stop.
+        let action = appear(action)
+            .look(self.fx.send_look())
+            .veil(surface, 999.0)
+            .clip(0.0);
+        // The sent text lifts out of the field as the field clears. Always a stack, so the
+        // field keeps its focus when the ghost comes and goes.
+        let ghost: Element<'_, Message> = match ghost {
+            Some((typed, look)) => appear(
+                container(
+                    text(typed.to_owned())
+                        .size(14)
+                        .wrapping(text::Wrapping::None),
+                )
+                .padding([8, 6])
+                .width(Length::Fill),
+            )
+            .look(look)
+            .veil(surface, 0.0)
+            .clip(0.0)
+            .into(),
+            None => Space::new().into(),
+        };
+        let input = stack![input, ghost].width(Length::Fill);
+        // A filled capsule, like a message field on a phone: no outline, a round send.
         body = body.push(
             container(row![input, action].spacing(8).align_y(Alignment::Center))
                 .padding(Padding {
-                    top: 5.0,
-                    bottom: 5.0,
-                    left: 8.0,
-                    right: 5.0,
+                    top: 4.0,
+                    bottom: 4.0,
+                    left: 12.0,
+                    right: 4.0,
                 })
-                .style(move |_: &Theme| container::Style {
-                    background: Some(t.background.into()),
-                    border: iced::Border {
-                        color: if active { t.ring } else { t.border },
-                        width: 1.0,
-                        radius: 12.0.into(),
-                    },
-                    ..Default::default()
-                }),
+                .style(style::tile(self.surface(), 999.0)),
         );
         let idle = self.request.is_none() && !self.loading;
         let mut footer = row![self.model_switcher(), self.context_selector()]
@@ -3260,14 +3648,14 @@ impl Island {
         if self.config.profiles.is_empty() {
             return self.tip(
                 container(
-                    text(self.badge_text())
-                        .size(13)
+                    text(fit_line(&self.badge_text(), 24).into_owned())
+                        .size(12)
                         .wrapping(text::Wrapping::None),
                 )
-                .width(156)
+                .max_width(180)
                 .clip(true)
-                .padding([4, 10])
-                .style(style::badge(t)),
+                .padding([5, 12])
+                .style(style::chip(t, self.surface())),
                 "Current model",
             );
         }
@@ -3276,10 +3664,10 @@ impl Island {
         container(
             pick_list(options, selected, |option| Message::PickProfile(option.id))
                 .placeholder("Profile removed")
-                .text_size(13)
-                .padding([4, 10])
+                .text_size(12)
+                .padding([5, 12])
                 .width(156)
-                .style(style::select(t))
+                .style(style::chip_select(t, self.surface()))
                 .menu_style(style::menu(t)),
         )
         .clip(true)
@@ -3294,9 +3682,9 @@ impl Island {
                 Some(self.config.context),
                 Message::SetContext,
             )
-            .text_size(13)
-            .padding([4, 10])
-            .style(style::select(t))
+            .text_size(12)
+            .padding([5, 12])
+            .style(style::chip_select(t, self.surface()))
             .menu_style(style::menu(t)),
             "How much of this chat is sent",
         )
@@ -3344,6 +3732,23 @@ impl Island {
         )
     }
 
+    /// Three dots in a wave while Bloop waits for the first word; still under reduce motion.
+    fn typing_dots(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let at = if self.reduce_motion() {
+            0.25
+        } else {
+            self.now.saturating_duration_since(self.born).as_secs_f32()
+        };
+        canvas(chat_motion::Dots {
+            t: at,
+            color: t.muted_foreground,
+        })
+        .width(chat_motion::DOTS_SIZE.width)
+        .height(chat_motion::DOTS_SIZE.height)
+        .into()
+    }
+
     /// Copy under every finished reply; Retry and Edit under the last one too.
     /// Hidden while a reply streams or types out.
     fn reply_actions(&self, index: usize, turn: &Turn) -> Option<Element<'_, Message>> {
@@ -3354,7 +3759,7 @@ impl Island {
         let mut actions = row![].spacing(2).align_y(Alignment::Center);
         if !turn.assistant.is_empty() {
             let copied = self.copied.as_deref() == Some(turn.assistant.as_str());
-            actions = actions.push(if copied {
+            let button = if copied {
                 self.small_button(
                     Icon::Check,
                     "Copied",
@@ -3368,7 +3773,14 @@ impl Island {
                     "Copy reply",
                     Message::CopyCode(turn.assistant.clone()),
                 )
-            });
+            };
+            // The check pops in after a copy, and the copy icon back once it expires.
+            actions = actions.push(
+                appear(button)
+                    .look(self.fx.copy_look(&turn.assistant))
+                    .veil(self.notch_fill(), style::RADIUS)
+                    .clip(0.0),
+            );
         }
         if last && !self.loading {
             actions = actions
@@ -3413,9 +3825,9 @@ impl Island {
         };
         let button = button(label.color(t.muted_foreground))
             .padding(if self.icons_ready { [3, 6] } else { [2, 8] })
-            .style(style::btn(t, Variant::Ghost))
+            .style(style::btn_calm(t, Variant::Ghost, style::RADIUS))
             .on_press_maybe(message);
-        self.tip(button, tip)
+        self.tip(self.glow(button, style::RADIUS), tip)
     }
 
     /// Provider, endpoint and model fields, shared by Settings and setup.
@@ -3423,16 +3835,19 @@ impl Island {
         let t = self.tokens();
         let mut fields = column![field(
             "Provider",
-            pick_list(
-                Provider::ALL,
-                Some(self.draft_config.provider),
-                Message::Provider,
-            )
-            .padding([10, 14])
-            .text_size(15)
-            .width(Length::Fill)
-            .style(style::select(t))
-            .menu_style(style::menu(t)),
+            self.glow(
+                pick_list(
+                    Provider::ALL,
+                    Some(self.draft_config.provider),
+                    Message::Provider,
+                )
+                .padding([10, 14])
+                .text_size(15)
+                .width(Length::Fill)
+                .style(style::select(t))
+                .menu_style(style::menu(t)),
+                style::RADIUS
+            ),
         ),]
         .spacing(16);
         if self.draft_config.provider == Provider::ChatGpt {
@@ -3551,12 +3966,15 @@ impl Island {
             fields = fields.push(field(
                 "Model",
                 row![
-                    pick_list(models, selected, |model| Message::Model(model.slug))
-                        .padding([10, 14])
-                        .text_size(15)
-                        .width(Length::Fill)
-                        .style(style::select(t))
-                        .menu_style(style::menu(t)),
+                    self.glow(
+                        pick_list(models, selected, |model| Message::Model(model.slug))
+                            .padding([10, 14])
+                            .text_size(15)
+                            .width(Length::Fill)
+                            .style(style::select(t))
+                            .menu_style(style::menu(t)),
+                        style::RADIUS
+                    ),
                     self.icon_action(
                         Icon::RefreshCw,
                         "Refresh models",
@@ -3577,6 +3995,22 @@ impl Island {
 const PILL_TEXT: f32 = 12.0;
 /// A generous average advance of Segoe UI at [`PILL_TEXT`], in pixels per character.
 const PILL_CHAR: f32 = 5.6;
+
+/// An icon-font glyph `size` pixels tall. With a `scale` it is drawn at that scale inside
+/// a fixed box the size of a full glyph, at rest too, so the button around it keeps still
+/// while it shrinks and grows.
+fn icon_glyph<'a>(icon: Icon, size: f32, scale: Option<f32>) -> Element<'a, Message> {
+    let glyph = text(icon.codepoint().to_string()).font(icons::FONT);
+    let Some(scale) = scale else {
+        return glyph.size(size).into();
+    };
+    glyph
+        .size(size * scale.max(0.05))
+        .line_height(text::LineHeight::default().to_absolute(size.into()))
+        .width(size)
+        .center()
+        .into()
+}
 
 fn notch_reveal(shape: Shape, size: Size, target: Size) -> f32 {
     let fit = |now: f32, goal: f32| {
@@ -3634,6 +4068,15 @@ fn panel_height(full: f32, work: Option<f32>) -> f32 {
 
 /// The window's height: the full panel, or the work area when that's shorter. Never less
 /// than the panel, since the panel is capped by the same work area.
+/// Room around the widest, tallest panel for the opening bounce to overshoot into.
+const OVERSHOOT_ROOM: f32 = 24.0;
+
+/// The window before the work area cuts it: the widest panel plus the bounce's room.
+fn full_canvas() -> (f32, f32) {
+    let (w, h) = NotchWidth::L.panel();
+    (w + OVERSHOOT_ROOM, h + OVERSHOOT_ROOM)
+}
+
 fn canvas_height(full: f32, work: Option<f32>) -> f32 {
     work.map_or(full, |work| work.min(full).max(0.0))
 }
@@ -3688,9 +4131,15 @@ fn place(rect: iced::Rectangle, inner: Element<'_, Message>) -> Element<'_, Mess
         .into()
 }
 
+/// How much the compact pill grows while the pointer rests on it: wider and a touch taller,
+/// like a key that rises to meet the finger.
+const HOVER_SWELL: Size = Size::new(6.0, 2.0);
+
 /// How long the pointer rests on a control before its tooltip shows. Iced redraws once
 /// when the time is up, so waiting costs nothing while idle.
 const TOOLTIP_DELAY: Duration = Duration::from_millis(700);
+/// How long a copy button shows its check.
+const COPIED_FOR: Duration = Duration::from_millis(1200);
 /// Space between a control and the tooltip below it, in logical pixels.
 const TOOLTIP_GAP: f32 = 4.0;
 
@@ -4233,7 +4682,11 @@ mod tests {
         let mut app = ready();
         for width in NotchWidth::ALL {
             app.config.notch_width = width;
-            assert_eq!(app.canvas_size(), Size::new(600.0, 580.0), "{width:?}");
+            assert_eq!(
+                app.canvas_size(),
+                Size::new(600.0 + OVERSHOOT_ROOM, 580.0 + OVERSHOOT_ROOM),
+                "{width:?}"
+            );
         }
     }
 
@@ -4303,6 +4756,310 @@ mod tests {
     }
 
     #[test]
+    fn opening_overshoots_inside_the_canvas_and_settles_exactly() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app.config.notch_width = NotchWidth::L;
+        let _ = app.present(Event::Shortcut);
+        let target = app.size_for(Shape::Expanded);
+        let (mut at, mut peak) = (Instant::now(), 0.0_f32);
+        for _ in 0..120 {
+            let _ = app.update(Message::Frame(at));
+            at += Duration::from_micros(16_667);
+            let size = app.size();
+            assert!(size.width <= app.canvas_size().width);
+            assert!(size.height <= app.canvas_size().height);
+            peak = peak.max(app.spring.h.value);
+        }
+        assert!(peak > target.height + 1.0, "no bounce: {peak}");
+        assert_eq!(app.size(), target);
+        // Closing never bounces back out.
+        let _ = app.present(Event::Shortcut);
+        let closed = app.size_for(app.presence.shape());
+        for _ in 0..120 {
+            let _ = app.update(Message::Frame(at));
+            at += Duration::from_micros(16_667);
+            assert!(app.spring.h.value >= closed.height - 0.01);
+        }
+    }
+
+    #[test]
+    fn switching_slides_slides_the_tab_and_stops() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        let _ = app.present(Event::Shortcut);
+        let _ = app.update(Message::Slides(slides::Action::OpenSlides));
+        let at = run_frames(&mut app, Instant::now(), 120);
+        assert!(!app.moving());
+        let _ = app.update(Message::Slides(slides::Action::Show(2)));
+        assert!(app.moving(), "the tab pill and slide animate");
+        assert!(
+            app.slides.shift.value > 0.0,
+            "a later slide comes in from the right"
+        );
+        run_frames(&mut app, at, 60);
+        assert!(!app.moving());
+        assert_eq!(app.slides.tab.value, 200.0);
+        assert_eq!(app.slides.shift.value, 0.0);
+        // Reduce motion jumps.
+        app.config.reduce_motion = ReduceMotion::On;
+        let _ = app.update(Message::Slides(slides::Action::Show(0)));
+        assert!(!app.moving());
+        assert_eq!(app.slides.tab.value, 0.0);
+    }
+
+    /// A ready app with chat motion on, whatever this machine's animation setting is.
+    fn moving_app() -> Island {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app
+    }
+
+    /// Runs frames until nothing moves (at most 10 s of them); returns the time after.
+    fn settle(app: &mut Island, from: Instant) -> Instant {
+        let mut at = from;
+        for _ in 0..600 {
+            if !app.moving() {
+                return at;
+            }
+            at = run_frames(app, at, 1);
+        }
+        panic!("the chat never settled: {:?}", app.fx);
+    }
+
+    #[test]
+    fn the_send_button_springs_in_and_out_with_the_text() {
+        let mut app = moving_app();
+        assert!(!app.moving());
+        assert_eq!(app.fx.send_look().scale, 0.0, "nothing to send: hidden");
+        let _ = app.update(Message::Input("h".into()));
+        assert!(app.moving(), "frames start");
+        let t = run_frames(&mut app, Instant::now(), 2);
+        let partway = app.fx.send_look();
+        assert!(partway.scale > 0.0 && partway.scale != 1.0, "{partway:?}");
+        let t = settle(&mut app, t);
+        assert_eq!(app.fx.send_look(), appear::Look::REST);
+        // More typing changes nothing.
+        let _ = app.update(Message::Input("hi".into()));
+        assert!(!app.moving());
+        let _ = app.update(Message::Input("  ".into()));
+        assert!(app.moving());
+        settle(&mut app, t);
+        assert_eq!(app.fx.send_look().scale, 0.0);
+    }
+
+    #[test]
+    fn the_send_button_pops_into_stop_and_back() {
+        let mut app = moving_app();
+        let _ = app.update(Message::Input("hello".into()));
+        let t = settle(&mut app, Instant::now());
+        let _task = app.update(Message::Send);
+        assert!(!app.fx.pop.settled(), "the icon pops into Stop");
+        assert!(app.fx.send_look().scale < 1.0);
+        let _ = app.chat_view();
+        let t = settle(&mut app, t);
+        assert_eq!(app.fx.send_look(), appear::Look::REST, "Stop stays shown");
+        let id = app.request_id;
+        let _ = app.update(Message::Finished(id, Ok(())));
+        app.finish_reveal();
+        assert!(app.moving(), "Stop leaves, nothing typed");
+        settle(&mut app, t);
+        assert_eq!(app.fx.send_look().scale, 0.0);
+    }
+
+    #[test]
+    fn a_sent_bubble_rises_once_and_never_on_a_rebuild_or_a_chat_switch() {
+        let mut app = moving_app();
+        let window = app.window.unwrap();
+        app.input = "hello".into();
+        let _task = app.update(Message::Send);
+        let chat = app.chat.id;
+        let start = app.fx.bubble_look(chat, 0);
+        assert_eq!(start.offset.y, chat_motion::BUBBLE_RISE);
+        assert_eq!(start.alpha, 0.0);
+        let (typed, _) = app
+            .fx
+            .ghost()
+            .expect("the sent text lifts out of the field");
+        assert_eq!(typed, "hello");
+        assert!(app.input.is_empty());
+        // Mid-rise, with the ghost and the waiting dots.
+        let _ = app.chat_view();
+        // Building the view doesn't step or restart anything.
+        let _ = app.view(window);
+        assert_eq!(app.fx.bubble_look(chat, 0), start);
+        let t = settle(&mut app, Instant::now());
+        assert_eq!(app.fx.bubble_look(chat, 0), appear::Look::REST);
+        assert!(app.fx.ghost().is_none());
+        // Rebuilds, ticks and a reply don't replay it.
+        let _ = app.view(window);
+        let _ = app.update(Message::Tick(t));
+        let id = app.request_id;
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta("hi".into())));
+        assert_eq!(app.fx.bubble_look(chat, 0), appear::Look::REST);
+        let _ = app.update(Message::Finished(id, Ok(())));
+        app.finish_reveal();
+        settle(&mut app, t);
+
+        // Mid-rise, another chat opens: nothing carries over, even at the same index.
+        exchange(&mut app, "second", "two");
+        assert_ne!(app.fx.bubble_look(chat, 1), appear::Look::REST);
+        let _ = app.update(Message::NewChat);
+        assert!(app.fx.bubble.is_none() && app.fx.reply.is_none());
+        app.input = "fresh".into();
+        let _task = app.update(Message::Send);
+        assert_eq!(
+            app.fx.bubble_look(chat, 0),
+            appear::Look::REST,
+            "keyed to its own chat"
+        );
+        assert_ne!(app.fx.bubble_look(app.chat.id, 0), appear::Look::REST);
+    }
+
+    #[test]
+    fn retry_keeps_the_bubble_still_and_the_reply_rises_again() {
+        let mut app = moving_app();
+        exchange(&mut app, "hello", "bad");
+        let t = settle(&mut app, Instant::now());
+        let _task = app.update(Message::Retry);
+        let chat = app.chat.id;
+        assert_eq!(app.fx.bubble_look(chat, 0), appear::Look::REST);
+        assert!(app.fx.ghost().is_none(), "nothing was typed");
+        let id = app.request_id;
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta("better".into())));
+        assert_ne!(app.fx.reply_look(chat, 0), appear::Look::REST);
+        settle(&mut app, t);
+    }
+
+    #[test]
+    fn the_reply_fades_up_once_when_its_first_text_shows() {
+        let mut app = moving_app();
+        app.input = "hello".into();
+        let _task = app.update(Message::Send);
+        let chat = app.chat.id;
+        let id = app.request_id;
+        assert_eq!(
+            app.fx.reply_look(chat, 0),
+            appear::Look::REST,
+            "nothing yet"
+        );
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta("Hi".into())));
+        let _ = app.chat_view();
+        let start = app.fx.reply_look(chat, 0);
+        assert_eq!(start.offset.y, chat_motion::REPLY_RISE);
+        assert_eq!(start.alpha, 0.0);
+        let t = run_frames(&mut app, Instant::now(), 3);
+        let partway = app.fx.reply_look(chat, 0);
+        // More text doesn't restart it.
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta(" there".into())));
+        assert_eq!(app.fx.reply_look(chat, 0), partway);
+        assert!(partway.alpha > 0.0 && partway.offset.y < chat_motion::REPLY_RISE);
+        settle(&mut app, t);
+        assert_eq!(app.fx.reply_look(chat, 0), appear::Look::REST);
+    }
+
+    #[test]
+    fn waiting_dots_need_no_frames_of_their_own() {
+        let mut app = moving_app();
+        app.input = "hello".into();
+        let _task = app.update(Message::Send);
+        settle(&mut app, Instant::now());
+        // Still waiting for the first word: the dots ride the mascot's ticks, no frames.
+        assert!(app.request.is_some() && app.shown_last().is_empty());
+        assert!(!app.moving());
+        assert!(app.mood().animated(), "the 33 ms tick runs while thinking");
+        let _ = app.chat_view();
+        // Without the mascot the dots still get their ticks.
+        app.config.mascot = false;
+        assert!(app.mood().animated());
+        let _ = app.chat_view();
+    }
+
+    #[test]
+    fn an_error_or_a_stop_shakes_the_reply_and_quitting_does_not() {
+        let mut app = moving_app();
+        app.input = "hello".into();
+        let _task = app.update(Message::Send);
+        let t = settle(&mut app, Instant::now());
+        let id = app.request_id;
+        let _ = app.update(Message::Finished(id, Err("boom".into())));
+        let chat = app.chat.id;
+        assert!(app.fx.shake.is_some());
+        let t = run_frames(&mut app, t, 3);
+        assert!(app.fx.shake_look(chat, 0).offset.x.abs() > 0.5);
+        let _ = app.chat_view();
+        let t = settle(&mut app, t);
+        assert_eq!(app.fx.shake_look(chat, 0), appear::Look::REST);
+
+        app.input = "again".into();
+        let _task = app.update(Message::Send);
+        let t = settle(&mut app, t);
+        let _ = app.update(Message::Cancel);
+        assert!(app.fx.shake.is_some(), "a stop shakes");
+        let t = settle(&mut app, t);
+        // Cancel with nothing running doesn't.
+        let _ = app.update(Message::Cancel);
+        assert!(app.fx.shake.is_none());
+
+        app.input = "last".into();
+        let _task = app.update(Message::Send);
+        settle(&mut app, t);
+        let _ = app.update(Message::Quit);
+        assert!(app.fx.shake.is_none(), "quitting isn't a failure");
+    }
+
+    #[test]
+    fn a_copy_shows_its_check_for_a_moment() {
+        let mut app = moving_app();
+        exchange(&mut app, "hello", "the answer");
+        let t = settle(&mut app, Instant::now());
+        let _task = app.update(Message::CopyCode("the answer".into()));
+        assert_eq!(app.copied.as_deref(), Some("the answer"));
+        assert_eq!(
+            app.fx.copy_look("the answer").alpha,
+            0.0,
+            "the check pops in"
+        );
+        let _ = app.chat_view();
+        let first = app.copy_generation;
+        let t = settle(&mut app, t);
+        // Copied again before the first timer: only the newest timer clears it.
+        let _task = app.update(Message::CopyCode("the answer".into()));
+        assert!(!app.moving(), "same button, no second pop");
+        let _ = app.update(Message::CopyExpired(first));
+        assert_eq!(app.copied.as_deref(), Some("the answer"), "stale timer");
+        let _ = app.update(Message::CopyExpired(app.copy_generation));
+        assert_eq!(app.copied, None, "expired");
+        assert!(app.moving(), "the copy icon pops back");
+        settle(&mut app, t);
+        assert_eq!(app.fx.copy_look("the answer"), appear::Look::REST);
+        assert_eq!(COPIED_FOR, Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn reduce_motion_snaps_every_chat_effect() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::On;
+        let _ = app.update(Message::Input("hello".into()));
+        assert!(!app.moving());
+        assert_eq!(app.fx.send_look(), appear::Look::REST, "shown at once");
+        let _task = app.update(Message::Send);
+        assert!(!app.moving());
+        let chat = app.chat.id;
+        assert_eq!(app.fx.bubble_look(chat, 0), appear::Look::REST);
+        assert!(app.fx.ghost().is_none());
+        let id = app.request_id;
+        let _ = app.update(Message::Chunk(id, StreamEvent::Delta("Hi".into())));
+        assert_eq!(app.fx.reply_look(chat, 0), appear::Look::REST);
+        let _ = app.update(Message::Cancel);
+        assert_eq!(app.fx.shake_look(chat, 0), appear::Look::REST);
+        let _task = app.update(Message::CopyCode("Hi".into()));
+        assert_eq!(app.fx.copy_look("Hi"), appear::Look::REST);
+        assert!(!app.moving());
+        let _ = app.chat_view();
+    }
+
+    #[test]
     fn reduce_motion_snaps() {
         let mut app = ready();
         app.config.reduce_motion = ReduceMotion::On;
@@ -4322,6 +5079,144 @@ mod tests {
         assert_eq!(app.size(), app.size_for(Shape::Expanded));
     }
 
+    /// Frames 1/60 s apart until the theme stops crossfading; returns how many it took.
+    fn frames_until_theme_settles(app: &mut Island) -> (u32, Vec<f32>) {
+        let mut at = Instant::now();
+        let mut seen = Vec::new();
+        for frame in 0..120 {
+            if !app.moving() {
+                return (frame, seen);
+            }
+            let _ = app.update(Message::Frame(at));
+            seen.push(app.theme_blend());
+            at += Duration::from_micros(16_667);
+        }
+        panic!("the theme never settled");
+    }
+
+    #[test]
+    fn theme_switch_crossfades_and_settles() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app.config.theme = ThemeChoice::Dark;
+        app.theme_mix = Spring::new(0.0);
+        let accent = app.config.accent;
+        assert!(!app.moving(), "nothing ticks at rest");
+        assert_eq!(app.tokens(), Tokens::with_accent(false, accent));
+
+        let _ = app.update(Message::Theme);
+        assert_eq!(app.config.theme, ThemeChoice::Light);
+        assert!(app.moving(), "the switch asks for frames");
+        // Nothing has been drawn yet: still dark until the first frame.
+        assert!(!app.light());
+        assert_eq!(app.tokens(), Tokens::with_accent(false, accent));
+
+        let (frames, seen) = frames_until_theme_settles(&mut app);
+        // About 0.2 to 0.5 s at 60 Hz, blending through the colours in between.
+        assert!((12..=30).contains(&frames), "settled after {frames} frames");
+        let near = seen.iter().position(|b| *b >= 0.95).unwrap() + 1;
+        assert!((13..=19).contains(&near), "95 % after {near} frames");
+        assert!(seen.windows(2).all(|w| w[1] >= w[0]), "{seen:?}");
+        let mid = seen.iter().copied().find(|b| *b > 0.3 && *b < 0.7);
+        assert!(mid.is_some(), "a frame lands mid-blend: {seen:?}");
+        // The toggle's glyph dips halfway, where the sun and moon swap.
+        app.theme_mix = Spring::new(50.0);
+        assert!(app.theme_pop() < 0.5);
+        assert!(app.light());
+        app.theme_mix = Spring::new(40.0);
+        assert!(!app.light());
+        let between = app.tokens();
+        assert_ne!(between, Tokens::with_accent(false, accent));
+        assert_ne!(between, Tokens::with_accent(true, accent));
+        assert!(app.notch_fill().r > 0.0 && app.notch_fill().r < 1.0);
+        app.theme_mix = Spring::new(100.0);
+
+        // Settled on exactly the light theme, and nothing ticks.
+        assert_eq!(app.theme_blend(), 1.0);
+        assert!(app.light());
+        assert_eq!(app.tokens(), Tokens::with_accent(true, accent));
+        assert_eq!(app.notch_fill(), Tokens::new(true).background);
+        assert_eq!(app.surface(), style::notch_surface(true));
+        assert_eq!(app.raised(), style::notch_raised(true));
+        assert_eq!(app.theme_pop(), 1.0);
+        assert!(!app.moving());
+        let _ = app.update(Message::Frame(Instant::now()));
+        assert!(app.last_frame.is_none());
+
+        // And back to dark.
+        let _ = app.update(Message::Theme);
+        assert_eq!(app.config.theme, ThemeChoice::Dark);
+        assert!(app.moving());
+        frames_until_theme_settles(&mut app);
+        assert_eq!(app.tokens(), Tokens::with_accent(false, accent));
+        assert_eq!(app.notch_fill(), iced::Color::from_rgb8(0, 0, 0));
+        assert!(!app.moving());
+    }
+
+    #[test]
+    fn theme_switch_can_reverse_mid_way() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app.config.theme = ThemeChoice::Dark;
+        app.theme_mix = Spring::new(0.0);
+        let _ = app.update(Message::Theme);
+        run_frames(&mut app, Instant::now(), 5);
+        let part = app.theme_blend();
+        assert!(part > 0.0 && part < 1.0);
+        let _ = app.update(Message::Theme);
+        assert_eq!(app.config.theme, ThemeChoice::Dark);
+        frames_until_theme_settles(&mut app);
+        assert_eq!(app.theme_blend(), 0.0);
+    }
+
+    #[test]
+    fn reduce_motion_snaps_the_theme() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::On;
+        app.config.theme = ThemeChoice::Dark;
+        app.theme_mix = Spring::new(0.0);
+        let _ = app.update(Message::Theme);
+        assert_eq!(app.theme_blend(), 1.0);
+        assert_eq!(app.tokens(), Tokens::with_accent(true, app.config.accent));
+        assert!(!app.moving(), "no frames for a snapped switch");
+    }
+
+    #[test]
+    fn following_windows_blends_its_switch() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app.config.theme = ThemeChoice::System;
+        app.system_light = false;
+        app.theme_mix = Spring::new(0.0);
+        // Windows turns light; the next message (here a blink check) picks it up.
+        app.system_light = true;
+        let _ = app.update(Message::Blink(Instant::now()));
+        assert!(app.moving());
+        assert_eq!(app.theme_blend(), 0.0);
+        let (frames, _) = frames_until_theme_settles(&mut app);
+        assert!(frames > 5, "blended, not snapped");
+        assert!(app.light());
+        assert!(!app.moving());
+    }
+
+    #[test]
+    fn the_saved_theme_loads_without_a_crossfade() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        app.theme_mix = Spring::new(0.0);
+        let config = Config {
+            theme: ThemeChoice::Light,
+            reduce_motion: ReduceMotion::Off,
+            ..Config::default()
+        };
+        let _ = app.update(loaded_msg(Ok(storage::Loaded {
+            config,
+            ..Default::default()
+        })));
+        assert_eq!(app.theme_blend(), 1.0);
+        assert!(!app.moving());
+    }
+
     #[test]
     fn notch_rect_follows_position() {
         let mut app = ready();
@@ -4334,7 +5229,86 @@ mod tests {
         app.config.notch_position = NotchPosition::Right;
         assert_eq!(app.notch_rect().x, canvas.width - width);
         assert_eq!(app.notch_rect().y, 0.0);
-        assert_eq!(canvas, Size::new(600.0, 580.0));
+        assert_eq!(
+            canvas,
+            Size::new(600.0 + OVERSHOOT_ROOM, 580.0 + OVERSHOOT_ROOM)
+        );
+    }
+
+    #[test]
+    fn the_hovered_pill_swells_and_settles_back_when_the_pointer_leaves() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        let compact = app.size_for(Shape::Compact);
+        let swollen = Size::new(
+            compact.width + HOVER_SWELL.width,
+            compact.height + HOVER_SWELL.height,
+        );
+        hover(&mut app);
+        let target = Size::new(app.spring.w.target, app.spring.h.target);
+        assert_eq!(target, swollen);
+        let at = run_frames(&mut app, Instant::now(), 120);
+        assert!(!app.animating(), "nothing ticks once swollen");
+        assert_eq!(app.size(), swollen);
+        let region = app.region;
+        // All of the swollen pill takes the click.
+        assert_eq!(app.content_rect().size(), swollen);
+
+        // Leaving: the pill is still Hover for a moment, but shrinks back at once.
+        let _ = app.present_at(Event::CursorLeft, at);
+        assert_eq!(app.presence.state(), State::Hover);
+        let target = Size::new(app.spring.w.target, app.spring.h.target);
+        assert_eq!(target, compact);
+        assert!(app.animating());
+        run_frames(&mut app, at, 120);
+        assert!(!app.animating());
+        assert_eq!(app.size(), compact);
+        assert_ne!(app.region, region, "the window region was re-cut");
+
+        // Coming back during the grace period swells it again.
+        let _ = app.present(Event::CursorEntered);
+        assert_eq!(app.spring.w.target, swollen.width);
+    }
+
+    #[test]
+    fn the_pills_words_stay_put_as_it_swells_at_every_position() {
+        for position in [
+            NotchPosition::Centre,
+            NotchPosition::Left,
+            NotchPosition::Right,
+        ] {
+            let mut app = ready();
+            app.config.notch_position = position;
+            hover(&mut app);
+            assert_ne!(app.swell(), (0.0, 0.0));
+            // Where the content sits in the unswollen pill...
+            let compact = app.size_for(Shape::Compact).width;
+            let x = app.x_in_canvas(compact);
+            // ...is where the swollen pill's padding puts it.
+            let (left, right, _) = app.swell_padding();
+            let rect = app.content_rect();
+            assert_eq!(
+                (rect.x + left, rect.x + rect.width - right),
+                (x, x + compact),
+                "{position:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_swell_snaps_with_reduce_motion_and_skips_peeks() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::On;
+        hover(&mut app);
+        let compact = app.size_for(Shape::Compact);
+        assert_eq!(app.size().width, compact.width + HOVER_SWELL.width);
+        assert!(!app.animating());
+
+        let mut app = ready();
+        let _ = app.update(Message::PeekTest);
+        let _ = app.present(Event::CursorEntered);
+        assert_eq!(app.presence.state(), State::Peek);
+        assert_eq!(app.spring.w.target, compact.width, "a peek doesn't swell");
     }
 
     #[test]
@@ -4457,7 +5431,7 @@ mod tests {
         // A taller monitor gives the full panel back.
         let _ = app.update(Message::WorkArea(now, Some(1400.0)));
         assert_eq!(app.size().height, 580.0);
-        assert_eq!(app.canvas_size().height, 580.0);
+        assert_eq!(app.canvas_size().height, 580.0 + OVERSHOOT_ROOM);
     }
 
     #[test]
@@ -5905,6 +6879,7 @@ mod tests {
                     can_previous: true,
                     can_next: true,
                     can_toggle: true,
+                    ..Default::default()
                 }),
                 volume: Some((0.5, false)),
             },
@@ -5919,6 +6894,372 @@ mod tests {
         // A paused track doesn't take over the pill.
         app.now_playing.track.as_mut().unwrap().playing = false;
         assert_ne!(app.pill_status(), "♪ Song · Band");
+    }
+
+    fn music_report(playing: bool, art: Option<u64>) -> Message {
+        Message::Platform(platform::Event::Media(platform::NowPlaying {
+            track: Some(platform::Track {
+                title: "Song".into(),
+                artist: "Band".into(),
+                playing,
+                can_previous: true,
+                can_next: true,
+                can_toggle: true,
+                timeline: Some(platform::Timeline {
+                    position: 30.0,
+                    duration: 180.0,
+                    reported: 0,
+                    rate: 1.0,
+                    can_seek: true,
+                }),
+                art: art.map(|id| platform::Art {
+                    id,
+                    width: 2,
+                    height: 2,
+                    rgba: std::sync::Arc::from(vec![255u8; 16]),
+                }),
+            }),
+            volume: Some((0.5, false)),
+        }))
+    }
+
+    /// Opens the notch on the Music slide and lets the opening settle.
+    fn open_music(app: &mut Island) {
+        hover(app);
+        let _ = app.update(Message::OpenClick);
+        let _ = app.update(Message::Slides(slides::Action::Show(slides::MUSIC)));
+        assert!(app.is_open());
+        assert_eq!(app.slides.panel, slides::Panel::Slides);
+        run_frames(app, Instant::now(), 240);
+        assert!(!app.moving());
+    }
+
+    #[test]
+    fn progress_moves_on_from_the_report_only_while_playing() {
+        let t = platform::Timeline {
+            position: 30.0,
+            duration: 180.0,
+            reported: 0,
+            rate: 1.0,
+            can_seek: true,
+        };
+        assert_eq!(media::elapsed(&t, true, 0.0), 30.0);
+        assert_eq!(media::elapsed(&t, true, 12.5), 42.5);
+        assert_eq!(media::elapsed(&t, false, 12.5), 30.0, "paused holds");
+        assert_eq!(
+            media::elapsed(&t, true, 1000.0),
+            180.0,
+            "never past the end"
+        );
+        assert_eq!(media::elapsed(&t, true, -5.0), 30.0, "no going back");
+        let fast = platform::Timeline { rate: 2.0, ..t };
+        assert_eq!(media::elapsed(&fast, true, 10.0), 50.0);
+        // A report 4 s old was true 4 s ago; unknown or implausible ages count as fresh.
+        let now = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            media::anchor_for(10_000, 14_000, now),
+            now - Duration::from_secs(4)
+        );
+        assert_eq!(media::anchor_for(0, 14_000, now), now);
+        assert_eq!(
+            media::anchor_for(20_000, 14_000, now),
+            now,
+            "report from the future"
+        );
+        assert_eq!(
+            media::anchor_for(1, 1 + 7 * 3600 * 1000, now),
+            now,
+            "far too old"
+        );
+        assert_eq!(media::clock(0.0), "0:00");
+        assert_eq!(media::clock(65.9), "1:05");
+        assert_eq!(media::clock(3725.0), "1:02:05");
+    }
+
+    #[test]
+    fn progress_ticks_only_on_the_open_music_slide_while_playing() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        let _ = app.update(music_report(true, None));
+        assert!(!app.progress_ticking(), "closed notch");
+        assert!(!app.music_eq_live(), "closed notch");
+        open_music(&mut app);
+        assert!(app.progress_ticking());
+        assert!(app.music_eq_live());
+        // The tick only redraws: it isn't activity that keeps bloop awake.
+        let before = app.last_activity;
+        let _ = app.update(Message::Music(media::Action::Tick));
+        assert_eq!(app.last_activity, before);
+        let _ = app.update(music_report(false, None));
+        assert!(!app.progress_ticking(), "paused");
+        assert!(!app.music_eq_live(), "paused");
+        let _ = app.update(music_report(true, None));
+        let _ = app.update(Message::Slides(slides::Action::Show(0)));
+        assert!(!app.progress_ticking(), "another slide");
+        assert!(!app.music_eq_live(), "another slide");
+        let _ = app.update(Message::Slides(slides::Action::Show(slides::MUSIC)));
+        let _ = app.update(Message::Slides(slides::Action::OpenChat));
+        assert!(!app.progress_ticking(), "the chat's card never ticks");
+        assert!(!app.music_eq_live(), "the chat's card stays still");
+        let _ = app.update(Message::Slides(slides::Action::OpenSlides));
+        assert!(app.progress_ticking());
+        let _ = app.update(Message::Music(media::Action::Drag(90.0)));
+        assert!(!app.progress_ticking(), "no tick under a drag");
+        app.config.reduce_motion = ReduceMotion::On;
+        assert!(!app.music_eq_live(), "reduce motion keeps the bars still");
+    }
+
+    #[test]
+    fn media_reports_do_not_keep_bloop_awake() {
+        let mut app = ready();
+        let before = app.last_activity;
+        let _ = app.update(music_report(true, None));
+        assert_eq!(app.last_activity, before);
+        assert!(app.playing(), "the report itself is taken");
+        // Using the controls still counts.
+        let _ = app.update(Message::Media(platform::MediaControl::TogglePlay));
+        assert!(app.last_activity > before);
+    }
+
+    #[test]
+    fn closing_the_notch_or_a_new_track_drops_a_seek() {
+        let mut app = ready();
+        let _ = app.update(music_report(true, None));
+        open_music(&mut app);
+        let _ = app.update(Message::Music(media::Action::Drag(90.0)));
+        // A fresh report of the same track leaves the drag alone.
+        let _ = app.update(music_report(true, None));
+        assert_eq!(app.music.seeking, Some(90.0));
+        let _ = app.update(Message::Toggle);
+        assert!(!app.is_open());
+        assert_eq!(app.music.seeking, None, "closed");
+
+        let _ = app.update(Message::Music(media::Action::Drag(90.0)));
+        let Message::Platform(platform::Event::Media(mut next)) = music_report(true, None) else {
+            unreachable!()
+        };
+        next.track.as_mut().unwrap().title = "Another song".into();
+        let _ = app.update(Message::Platform(platform::Event::Media(next)));
+        assert_eq!(app.music.seeking, None, "another track");
+    }
+
+    /// The open slides drawn off screen: the pixels (RGBA) and the size.
+    #[cfg(windows)]
+    fn draw_slides(app: &mut Island) -> (Vec<u8>, Size<u32>) {
+        use iced::advanced::{Layout, layout, mouse, renderer, renderer::Headless, widget::Tree};
+        style::load_weights();
+        iced::advanced::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(std::borrow::Cow::Borrowed(icons::FONT_BYTES));
+        app.icons_ready = true;
+        app.slides.panel = slides::Panel::Slides;
+        let size = app.size_for(Shape::Expanded);
+        let mut renderer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(<iced::Renderer as Headless>::new(
+                style::REGULAR,
+                16.0.into(),
+                Some("tiny-skia"),
+            ))
+            .expect("the software renderer needs no GPU");
+        let mut element = app.slides_content();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &renderer::Style {
+                text_color: app.tokens().foreground,
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &iced::Rectangle::with_size(size),
+        );
+        let size = Size::new(size.width as u32, size.height as u32);
+        let pixels = renderer.screenshot(size, 1.0, app.notch_fill());
+        (pixels, size)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_weather_sits_in_the_middle_of_its_tile() {
+        let mut app = ready();
+        app.config.weather = true;
+        app.config.weather_place = Some(bloop::weather::Place {
+            latitude: 0.0,
+            longitude: 0.0,
+            city: "Zitni Potok".into(),
+        });
+        app.slides.go_to(0, false);
+        app.slides.weather = Some((
+            bloop::weather::Weather {
+                temperature: 4.0,
+                code: 3,
+                day: true,
+            },
+            Instant::now(),
+        ));
+        let (pixels, size) = draw_slides(&mut app);
+        let at = |x: u32, y: u32| {
+            let i = ((y * size.width + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        // The weather tile: right of the gap in the middle, below the tabs, inside its corners.
+        let (left, right) = (size.width / 2 + 24, size.width - SHOULDER as u32 - 16 - 20);
+        let (top, bottom) = (size.height - 14 - 130, size.height - 14 - 12);
+        let tile = at(left, bottom);
+        let ink = |x: u32, y: u32| at(x, y).iter().zip(tile).any(|(a, b)| a.abs_diff(b) > 40);
+        let columns: Vec<u32> = (left..right)
+            .filter(|&x| (top..bottom).any(|y| ink(x, y)))
+            .collect();
+        let rows: Vec<u32> = (top..bottom)
+            .filter(|&y| (left..right).any(|x| ink(x, y)))
+            .collect();
+        let middle = |v: &[u32]| (v[0] + v[v.len() - 1]) as f32 / 2.0;
+        // The tiles split the width inside the 16 px margins, with 8 px between them.
+        let inner = size.width as f32 - 2.0 * (SHOULDER + 16.0);
+        let centre = size.width as f32 - SHOULDER - 16.0 - (inner - 8.0) / 4.0;
+        assert!(
+            (middle(&columns) - centre).abs() < 4.0,
+            "{columns:?} {centre}"
+        );
+        // Above and below: the tile runs from under the tabs to 14 px above the edge.
+        let space = (rows[0], size.height - 14 - rows[rows.len() - 1]);
+        assert!(space.1 > 20 && rows[0] > top, "{space:?}");
+    }
+
+    #[test]
+    fn a_seek_without_a_release_settles_by_itself() {
+        // The arrow keys and Ctrl + wheel move the slider but never release it.
+        let mut app = ready();
+        let _ = app.update(music_report(true, None));
+        open_music(&mut app);
+        let _ = app.update(Message::Music(media::Action::Drag(60.0)));
+        let first = app.music.seek_generation;
+        let _ = app.update(Message::Music(media::Action::Drag(90.0)));
+        let _ = app.update(Message::Music(media::Action::Settle(first)));
+        assert_eq!(app.music.seeking, Some(90.0), "an older move's timer");
+        let _ = app.update(Message::Music(media::Action::Settle(first + 1)));
+        assert_eq!(app.music.seeking, None);
+        let timeline = app.now_playing.track.as_ref().unwrap().timeline.unwrap();
+        assert_eq!(timeline.position, 90.0);
+        assert!(app.progress_ticking(), "the bar moves on again");
+    }
+
+    #[test]
+    fn seek_drag_shows_the_new_position_and_sends_once() {
+        let mut app = ready();
+        let _ = app.update(music_report(true, None));
+        let _ = app.update(Message::Music(media::Action::Drag(90.0)));
+        assert_eq!(app.music.seeking, Some(90.0));
+        let _ = app.update(Message::Music(media::Action::Release));
+        assert_eq!(app.music.seeking, None);
+        let timeline = app.now_playing.track.as_ref().unwrap().timeline.unwrap();
+        assert_eq!(timeline.position, 90.0);
+        // A second release without a drag does nothing.
+        let _ = app.update(Message::Music(media::Action::Release));
+        assert_eq!(app.music.seeking, None);
+    }
+
+    #[test]
+    fn play_morph_and_skip_nudge_spring_and_settle() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        let _ = app.update(music_report(false, None));
+        open_music(&mut app);
+        assert_eq!(app.music.play.value, 0.0);
+        let _ = app.update(music_report(true, None));
+        assert!(app.music.moving(), "the glyphs cross-fade");
+        assert!(app.moving(), "and ask for frames");
+        let mut at = run_frames(&mut app, Instant::now(), 4);
+        let mid = app.music.play.value;
+        assert!(mid > 0.0 && mid < 100.0, "{mid}");
+        at = run_frames(&mut app, at, 120);
+        assert_eq!(app.music.play.value, 100.0);
+        assert!(!app.moving(), "settled: no more frames");
+        // Next nudges the title forward 8-12 px and springs back.
+        let _ = app.update(Message::Media(platform::MediaControl::Next));
+        let mut peak: f32 = 0.0;
+        for _ in 0..120 {
+            at = run_frames(&mut app, at, 1);
+            peak = peak.max(app.music.nudge.value);
+        }
+        assert!((8.0..=12.0).contains(&peak), "peak {peak}");
+        assert_eq!(app.music.nudge.value, 0.0);
+        assert!(!app.moving());
+        let _ = app.update(Message::Media(platform::MediaControl::Previous));
+        let mut low: f32 = 0.0;
+        for _ in 0..120 {
+            at = run_frames(&mut app, at, 1);
+            low = low.min(app.music.nudge.value);
+        }
+        assert!((-12.0..=-8.0).contains(&low), "low {low}");
+        // Mute cross-fades too.
+        let _ = app.update(Message::Media(platform::MediaControl::ToggleMute));
+        assert!(app.music.moving());
+        run_frames(&mut app, at, 120);
+        assert_eq!(app.music.mute.value, 100.0);
+        assert!(!app.moving());
+    }
+
+    #[test]
+    fn music_motion_snaps_with_reduce_motion_or_a_closed_notch() {
+        let mut app = ready();
+        app.config.reduce_motion = ReduceMotion::Off;
+        // Closed: nothing shows the motion, so it jumps.
+        let _ = app.update(music_report(true, None));
+        assert_eq!(app.music.play.value, 100.0);
+        assert!(!app.music.moving());
+        let _ = app.update(Message::Media(platform::MediaControl::Next));
+        assert!(!app.music.moving(), "no nudge while closed");
+        app.config.reduce_motion = ReduceMotion::On;
+        open_music(&mut app);
+        let _ = app.update(music_report(false, None));
+        assert_eq!(app.music.play.value, 0.0);
+        let _ = app.update(Message::Media(platform::MediaControl::Next));
+        let _ = app.update(Message::Media(platform::MediaControl::ToggleMute));
+        assert_eq!(app.music.mute.value, 100.0);
+        assert!(!app.music.moving(), "reduce motion: no nudge, no fades");
+        // A spring caught mid-way by reduce motion snaps on the next frame.
+        app.music.nudge.velocity = 400.0;
+        let _ = app.update(Message::Frame(Instant::now()));
+        assert!(!app.music.moving());
+        assert_eq!(app.music.nudge.value, 0.0);
+    }
+
+    #[test]
+    fn art_uploads_once_per_picture() {
+        let mut app = ready();
+        let _ = app.update(music_report(true, Some(7)));
+        let first = app.music_art_id().unwrap();
+        assert_eq!(first.0, 7);
+        let _ = app.update(music_report(false, Some(7)));
+        assert_eq!(
+            app.music_art_id().unwrap(),
+            first,
+            "same picture, same handle"
+        );
+        let _ = app.update(music_report(true, Some(8)));
+        assert_eq!(app.music_art_id().unwrap().0, 8);
+        let _ = app.update(music_report(true, None));
+        assert!(
+            app.music_art_id().is_none(),
+            "falls back to the equalizer tile"
+        );
+        // Both layouts build with and without art.
+        open_music(&mut app);
+        assert!(app.music_card().is_some());
+        let _ = app.view(app.window.unwrap());
+        let _ = app.update(music_report(true, Some(9)));
+        assert!(app.media_row().is_some());
+        let _ = app.view(app.window.unwrap());
     }
 
     /// The overlay's pending send, as its timer would deliver it.
@@ -6303,13 +7644,13 @@ mod tests {
         let _ = app.present(Event::Shortcut);
         assert_eq!(app.size().width, 540.0);
         let _ = app.update(Message::SetNotchWidth(NotchWidth::L));
-        assert_eq!(app.canvas_size().width, 600.0);
+        assert_eq!(app.canvas_size().width, 600.0 + OVERSHOOT_ROOM);
         assert_eq!(app.size().width, 600.0);
         let _ = app.update(Message::SetNotchPosition(NotchPosition::Right));
         assert_eq!(
-            app.notch_rect().x,
-            0.0,
-            "panel fills the canvas, so x is 0 at any position"
+            app.notch_rect().x + app.size().width,
+            app.canvas_size().width,
+            "the widest panel stays flush with the right edge, the bounce room on its left"
         );
     }
 

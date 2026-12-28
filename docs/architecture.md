@@ -675,3 +675,238 @@ The fix:
 - The overlay lost its dark card: a round badge for Bloop and a separate speech bubble. The
   window region is the union of the two (`platform::shape_many`, since `shape` takes a
   single polygon).
+
+### Island feel: bounce, borderless tiles, sliding tabs (2026-12-09)
+
+The user said the notch still did not feel like macOS and had no micro-animations.
+- **Bounce on open.** `Spring` takes a damping ratio and uses the closed-form underdamped
+  solution, so frame spacing still does not change the trajectory. Growing uses
+  `Feel::bounce()` (0.72–0.8, a 1–5 % overshoot). Shrinking stays critically damped,
+  so the notch never springs back out of the bezel. The window is `OVERSHOOT_ROOM`
+  (24 px) wider and taller than the widest panel, and `size()` is clamped to the
+  canvas, so the overshoot is never clipped flat.
+- **Island shapes.** The open corner radius grows to about 36 px. The dark fill is pure
+  black. The tiles inside are borderless rounded surfaces instead of outlined shadcn
+  cards.
+- **Micro-animations.** The selected tab is a pill that springs between tabs, and the
+  labels brighten as it arrives. A new slide slides 28 px in from its side and fades in.
+  Both run on the same redraw-synced frames as the notch, only while they move, and
+  reduce motion snaps them.
+- **Type.** The notch uses Segoe UI Variable, the closest system face to SF. It
+  ships with Windows 11. Windows 10 and Linux fall back to the default sans. Iced matches
+  the family name inside the font file, which is "Segoe UI Variable"; the "Segoe UI
+  Variable Text" name that Windows shows finds nothing (fixed 2026-12-28). The engine also
+  takes the family only at an exact weight, and this one variable file is listed at 400, so
+  `style::load_weights` lists it again at 600 and 700 at startup.
+
+- **Long titles (2026-12-28).** Iced 0.14 can wrap or cut text but not shorten it, so
+  `ui::ellipsis` measures the line at layout and ends it in "…". It can reserve room for
+  what follows in a row, which keeps the equalizer beside a long song title.
+- **Weather symbols (2026-12-28).** They are drawn in one colour from Segoe UI Symbol. The
+  text engine (swash) drops the last row or column of pixels of a colour emoji, which took
+  the bottom outline off the cloud at any size.
+
+### Animated hover and press (2026-12-09)
+
+Iced swaps a button's style the instant the pointer arrives. `ui::glow` wraps a button
+in a small custom widget instead (this needs iced's `advanced` feature, which adds no
+dependency). On hover it fades in a soft highlight, at about 16/s. On a press the
+highlight deepens and the button shrinks 4 %, quickly on the way down and slower on the
+way back. Each glow keeps its state in the widget tree and asks for redraws only while
+it moves. Buttons inside a glow use `style::btn_calm`, which keeps the resting look, so
+the hover doesn't jump first. Reduce motion jumps straight to the end.
+
+The chat panel lost its divider. The prompt is a filled capsule with a round send
+button, the model and context chips are filled capsules (the model name ends in "…"
+rather than being cut mid-word), and the bubbles are rounder.
+
+
+### Now playing: art, position and motion (2026-12-09)
+
+The Music slide and the chat's media card now look and move like a phone's now-playing.
+
+- **Album art, event-driven.** The media thread reads the GSMTC thumbnail only when the
+  session's `MediaPropertiesChanged` fires or the current session changes, never on a
+  timer or on a Refresh. Windows' own decoders (`Windows.Graphics.Imaging`
+  `BitmapDecoder`, on the media thread) scale it so the longer side is at most 192 px and
+  hand back RGBA. Streams over 4 MiB or sources over 4096 px a side are skipped. The UI
+  turns each picture into one `image::Handle`, keyed by a hash of the pixels, so it is
+  uploaded once per picture, not once per report. Without art the equalizer tile stays.
+- **Why `image-without-codecs`, not `image`.** Iced's image widget needs the `image`
+  feature family. Plain `image` turns on every codec of the `image` crate.
+  `image-without-codecs` keeps the widget and the `image` crate with no codecs (plus
+  `kamadak-exif`, which iced's raster path always pulls in). Nothing in bloop decodes a
+  file with it: pixels arrive decoded, so the art is never decoded on the render thread
+  and a huge image can't stall a frame. Linux reports no media, so it never shows art.
+  The `windows` crate gains the `Graphics_Imaging` and `Storage_Streams` features, which
+  are bindings, not new crates.
+- **Position.** GSMTC's timeline (start, end, position, last-updated time) is read on
+  `TimelinePropertiesChanged`, along with the playback rate and whether seeking is
+  allowed. The platform keeps the raw report, so an unchanged session still sends
+  nothing new. Nor does a position the UI has already extrapolated to within a second
+  (`Reporter`, `worth_reporting`), so players that repeat it every few seconds don't redraw a closed
+  notch. Media reports aren't activity either: Bloop can nap while music plays. The UI anchors the reported position to its own clock and extrapolates
+  while playing (`media::elapsed`). A one-second `time::every` runs only while the Music
+  slide shows a playing track with a length and nothing is being dragged, and it only
+  asks for a redraw. The chat card's bar moves only when the chat redraws anyway.
+- **Seek.** When the session allows it, the bar is a slim slider. Releasing a drag or a
+  click sends `MediaControl::Seek` (`TryChangePlaybackPositionAsync`, relative to the
+  timeline's start) and shows the new position at once. Otherwise it is a progress bar.
+  Iced's slider reports no release for the arrow keys or Ctrl + wheel, so a seek that
+  hasn't moved for half a second is sent too, even while the button is still held. Closing
+  the notch or a new track drops an unfinished seek.
+- **Motion.** Three springs in `media::Fx`: the play/pause glyphs cross-fade and scale
+  into each other, skip next/previous kicks the title about 10 px that way and springs
+  back, and the mute glyph cross-fades while the volume fill dims. They step on the
+  notch's redraw-synced frames (`Island::moving`), only while they move, and snap under
+  reduce motion or while the notch is closed. Transport and mute buttons use the glow.
+- **Equalizers.** `media::LiveBars` is a canvas that animates itself: while live it asks
+  for a redraw every 33 ms and reads its own clock, so the view is not rebuilt for it.
+  It is live only on the Music slide while music plays and motion is on
+  (`music_eq_live`). The chat card's bars stay still, as before.
+- **Sliders.** `style::slim_slider`: a 4 px rounded rail filled up to the value, no knob
+  at rest; under the pointer the rail thickens to 6 px and a small knob appears.
+
+**Network.** bloop makes no request for the art. A media app hands GSMTC a stream
+reference. Browsers and Spotify supply the image bytes. If an app instead hands Windows a
+web URL, opening that reference could fetch it. This has not been seen, and bloop
+cannot tell the two apart.
+### Theme crossfade (2026-12-09)
+
+Switching between light and dark used to swap every colour in one frame. Now the drawn
+theme is a spring, `Island::theme_mix`, in percent (0 dark, 100 light). It is critically
+damped with stiffness 300: the colours are 95 % of the way after about 0.27 s, the
+spring snaps to rest at about 0.43 s, and it can reverse mid-way.
+- **Lazy target.** `Island::update` wraps the real handler and then calls `sync_theme`,
+  which points the spring at the chosen theme. Every way the theme changes is covered:
+  the toggle, Settings, setup, and a "Follow Windows" change picked up from the OS. No
+  call site has to remember to start the fade. The saved theme at startup (`Loaded`)
+  snaps, so launching never fades.
+- **Frames only while it moves.** `moving()` includes the crossfade, so it uses the
+  notch's redraw-synced frames and stops when the spring snaps. Reduce motion jumps
+  straight to the end without asking for a frame.
+- **Colours blend, booleans flip halfway.** `Tokens::lerp` blends every token, and the
+  ends return the exact `Tokens::new` values. `tokens()`, the notch fill, `surface()`,
+  `raised()`, the light theme's outline (its alpha fades), the glow tint, the accent
+  swatches and the iced palette all use the blend, so the Settings window fades too.
+  `light()` is now "the drawn theme is at least half light". It is used for glyphs and
+  the base iced palette. `light_target()` is the chosen theme, used by the toggle and the
+  setup preview. `style::chip` and `chip_select` take a fill colour instead of a flag.
+- **Toggle micro-animation.** Iced text can't rotate. Instead the sun or moon glyph
+  shrinks to 45 % halfway through the fade, swaps there, and grows back. It sits in a
+  fixed box, at rest too, so the button doesn't move (`icon_glyph`). This happens in
+  the header button and in the Controls tile. The toggle already made Bloop smile
+  (`Mood::Happy`, whose eyes ignore a blink). A change from Settings or from Windows now
+  makes him blink.
+- **Limitation.** "Follow Windows" still reads the OS theme only when the panel opens. It
+  doesn't listen for `WM_SETTINGCHANGE`. When the OS theme has changed, the panel now
+  fades to it as it opens instead of snapping.
+### Chat micro-animations (2026-12-09)
+
+The chat now moves the way a phone's messages app does. Here is what animates:
+- **Send button.** It springs in, with a little overshoot, once there is something to
+  send, and leaves without one when the field empties. It pops into Stop while a reply
+  streams and pops back after.
+- **Sent message.** The new bubble rises 16 px from the composer side, growing from
+  96 % and fading in. The text it came from lifts 8 px out of the field and fades.
+- **Waiting.** Three dots wave in turn until the first word arrives.
+- **Reply.** It fades up 10 px as it starts, then the typewriter carries on as before.
+- **Errors and stops.** A failed or stopped reply shakes about 6 px from side to side.
+- **Copying.** The copy button pops to a check for 1.2 s, then back.
+
+Where the state lives and why:
+- The springs live in the app (`ui::chat_motion`), not in widget tree state. A tree
+  diffs by position, so a Retry, the oldest turn dropping off, or a chat switch would
+  hand the state to the wrong message or play it again.
+- The app starts each effect from an event: a send, the first text of a reply, an
+  error or Stop, a copy. Never from `view`.
+- Each effect is keyed by chat id and turn index and is dropped once it settles, so it
+  plays once.
+- Starting or opening a chat drops every effect.
+- Quit and other internal cancels don't shake. Only the Stop button and a failed reply
+  do.
+- Retry keeps the same bubble still, and only the new reply rises.
+- The send button's target is derived from the app state after every update, so the
+  many paths that change the field (typing, recall, suggestions, edit, commands,
+  attachments) all agree.
+
+How the frames are driven:
+- The springs step on the existing redraw-synced `Message::Frame`, which runs only while
+  `Island::moving()` is true. Nothing ticks once they settle.
+- The dots don't add frames. They are a pure function of `self.now`, which the mascot's
+  33 ms tick already advances while Bloop is thinking.
+- The copy check expires with a one-shot sleep tagged with a generation, so a later copy
+  isn't cleared early.
+- Under reduce motion every effect is at its end at once, and the dots stand still.
+
+`ui::appear` is a stateless draw-only wrapper:
+- It translates and scales with `with_transformation`, so layout never changes. The
+  `follow` and scroll logic are untouched, and hit-testing stays put.
+- Iced has no group opacity, so a fade is a veil: a quad in the colour of the surface
+  underneath, drawn in its own layer. Within one layer Iced draws quads before text, so
+  a veil in the same layer would leave the text showing.
+- A layer inside a scrollable isn't clipped by the scrollable, so each clip meets the
+  draw viewport. A rising item is clipped to its own bounds plus the gap below it.
+- At rest the content draws directly, with no layers.
+- The composer is always a `stack![input, ghost]`, so the field keeps its focus when the
+  ghost text comes and goes. While the ghost is there the placeholder is empty.
+
+Some limits and side effects:
+- When the send button is hidden it takes no pointer, tooltip or click.
+- The dots are one line tall, so the first word doesn't shift the chat.
+- The copy button isn't a true crossfade: the new icon pops in and the old one is gone
+  at once.
+- Code blocks' "Copied" also clears after 1.2 s. It used to stay until the next copy.
+### Micro-animations everywhere (2026-12-09)
+
+Every clickable control now moves on hover and press, not only the notch's. All of it
+is the same pattern as `ui::glow`: a small custom widget keeps its animation in the
+widget tree, eases toward a goal on each `RedrawRequested`, asks for the next redraw
+only while unsettled, and snaps when reduce motion is on. Nothing ticks at idle, and
+none of it touches the notch's `Message::Frame` loop.
+
+- **Buttons.** `Island::button` and a new `Island::pressable` return `glow::Pressable`,
+  a builder that keeps `on_press`/`on_press_maybe` chaining and becomes a glowing
+  element. The tint depends on the variant (`glow::Tint::for_variant`): filled buttons
+  (Primary, Destructive) fade toward the page background at 1.5× strength, which is what
+  the old instant hover did with `mix(primary, background)`, so a white button darkens on
+  dark and a black or accent one lightens on light; chrome fades toward the text colour;
+  Bare buttons (the mascot, swatches) only dip and shrink. A glow now reads the wrapped
+  widget's cursor: a disabled button (arrow, not hand) neither glows nor dips.
+- **Switches.** Iced's toggler draws the knob straight from its value, so no wrapper can
+  move it. `ui::switch` is a replacement with the same layout (16 px track, 8 px gap,
+  label), behaviour (a press anywhere on it flips it) and colours (taken from
+  `toggler::default`, interpolated), whose knob springs across. A switch that inherits
+  another's place in the tree (a page change) starts at its own value instead of sliding.
+- **Focus rings.** `ui::focus` wraps an input whose style keeps the resting border
+  (`style::input_calm`, `editor_calm`), asks the input whether it has focus through
+  iced's own `Focusable` operation, and draws the ring colour over the border with an
+  eased opacity. It works for `text_input` and `text_editor`.
+- **Tooltips.** Iced's tooltip overlay receives no events, so its bubble can't time
+  itself. `ui::tip` wraps the tooltip in a timer that mirrors its delay and shares an
+  opacity with the bubble through an `Rc<Cell<f32>>`; the bubble draws its own card and
+  text at that opacity (iced 0.14 has no layer opacity) and rises 4 px into place.
+- **App window pages.** `ui::page` is keyed by the page shown. A new page starts 14 px
+  low and springs up under a veil of the window background, as a draw-time transform
+  clipped to the page, so nothing re-lays out per frame.
+- **Pill swell.** The hovered compact pill springs 6 px wider and 2 px taller, through the
+  existing size spring (`Island::target_size`; `size_for` is unchanged). It swells only
+  while the pointer is inside, so it settles back as soon as the pointer leaves, before
+  the leave delay ends. Peek and Hover share a shape, so `present_at` also retargets when
+  the swell changes. `content_rect` grows with the swell and the pill's padding grows by
+  the same amount on the side that grew (both sides when centred, the inner side at a
+  screen edge), so the words don't move and every pixel of the swollen pill takes the
+  click. The region is re-cut from the drawn size as before, and the voice bubble keeps
+  its gap below the swollen pill.
+- **Selects.** The settings pick-lists (provider, model, default profile, setup's
+  choice) keep a calm `style::select` and glow like buttons; the menu still opens through
+  the glow's overlay. The dictation page's two pick-lists use iced's default style and
+  were left as they were.
+
+Left as they were, on purpose: the chat view's suggestions and greeter, the composer and
+the media controls (another branch is reworking those), though the composer's filled
+send and stop buttons go through the shared `icon_action` and so now tint toward the
+background like other filled buttons; the reply renderer's copy button
+(`rich.rs`); and the checkbox's check mark, which still flips at once (its rows glow and
+dip). The eyes don't glance toward the pointer: the notch doesn't track the cursor's
+position, and adding a cursor-move listener for it wasn't worth the events.
