@@ -1423,5 +1423,11 @@ Not checked:
     renderer and reads its pixels (Windows only, no GPU or window). The words were pure
     white under the veil before the fix.
 - `cargo fmt --check`, clippy and all tests pass with and without `--features dictation`.
-- Not checked: any of it on screen, a real player's reports and seeks, the DirectX 12
-  renderer's pixels, and Linux.
+- On screen (Windows 11, 1920x1080 at 100 %, debug build, a copy of the user's data): Now,
+  Music and chat in dark and light, Controls in dark, and the app window's Home page in both
+  themes, captured with `PrintWindow`. The new font shows in regular, semibold and bold.
+  Album art, position and volume came from a real browser session. Found: a long title on
+  the Music slide is cut mid-letter and pushes its equalizer out; the weather cloud's
+  bottom edge is clipped and its tile looks unbalanced.
+- Not checked: anything that moves or needs a pointer (hover, theme and page fades, chat
+  animations), a real seek, other page layouts and display scales, and Linux.
