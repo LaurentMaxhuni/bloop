@@ -1030,6 +1030,8 @@ impl Island {
                 | Message::FullscreenPoll
                 | Message::Focus(..)
                 | Message::Music(media::Action::Tick)
+                // Players report on their own, some every few seconds.
+                | Message::Platform(platform::Event::Media(_))
         ) {
             self.last_activity = Instant::now();
             self.now = self.last_activity;
@@ -2525,6 +2527,10 @@ impl Island {
         let (state, shape) = (self.presence.state(), self.presence.shape());
         if state == State::Open && state_before != State::Open {
             self.slides.panel = panel;
+        }
+        if state_before == State::Open && state != State::Open {
+            // The slider goes with the panel, so its release would never come.
+            self.music.seeking = None;
         }
         // Peek and Hover share the pill's shape, but only the pill under the pointer swells,
         // and it settles back as soon as the pointer leaves.
@@ -7000,6 +7006,58 @@ mod tests {
         assert!(!app.progress_ticking(), "no tick under a drag");
         app.config.reduce_motion = ReduceMotion::On;
         assert!(!app.music_eq_live(), "reduce motion keeps the bars still");
+    }
+
+    #[test]
+    fn media_reports_do_not_keep_bloop_awake() {
+        let mut app = ready();
+        let before = app.last_activity;
+        let _ = app.update(music_report(true, None));
+        assert_eq!(app.last_activity, before);
+        assert!(app.playing(), "the report itself is taken");
+        // Using the controls still counts.
+        let _ = app.update(Message::Media(platform::MediaControl::TogglePlay));
+        assert!(app.last_activity > before);
+    }
+
+    #[test]
+    fn closing_the_notch_or_a_new_track_drops_a_seek() {
+        let mut app = ready();
+        let _ = app.update(music_report(true, None));
+        open_music(&mut app);
+        let _ = app.update(Message::Music(media::Action::Drag(90.0)));
+        // A fresh report of the same track leaves the drag alone.
+        let _ = app.update(music_report(true, None));
+        assert_eq!(app.music.seeking, Some(90.0));
+        let _ = app.update(Message::Toggle);
+        assert!(!app.is_open());
+        assert_eq!(app.music.seeking, None, "closed");
+
+        let _ = app.update(Message::Music(media::Action::Drag(90.0)));
+        let Message::Platform(platform::Event::Media(mut next)) = music_report(true, None) else {
+            unreachable!()
+        };
+        next.track.as_mut().unwrap().title = "Another song".into();
+        let _ = app.update(Message::Platform(platform::Event::Media(next)));
+        assert_eq!(app.music.seeking, None, "another track");
+    }
+
+    #[test]
+    fn a_seek_without_a_release_settles_by_itself() {
+        // The arrow keys and Ctrl + wheel move the slider but never release it.
+        let mut app = ready();
+        let _ = app.update(music_report(true, None));
+        open_music(&mut app);
+        let _ = app.update(Message::Music(media::Action::Drag(60.0)));
+        let first = app.music.seek_generation;
+        let _ = app.update(Message::Music(media::Action::Drag(90.0)));
+        let _ = app.update(Message::Music(media::Action::Settle(first)));
+        assert_eq!(app.music.seeking, Some(90.0), "an older move's timer");
+        let _ = app.update(Message::Music(media::Action::Settle(first + 1)));
+        assert_eq!(app.music.seeking, None);
+        let timeline = app.now_playing.track.as_ref().unwrap().timeline.unwrap();
+        assert_eq!(timeline.position, 90.0);
+        assert!(app.progress_ticking(), "the bar moves on again");
     }
 
     #[test]

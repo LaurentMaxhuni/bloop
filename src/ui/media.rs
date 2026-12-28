@@ -39,6 +39,8 @@ const MAX_REPORT_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 pub const PROGRESS_TICK: Duration = Duration::from_secs(1);
 /// The live equalizer's frame interval (about 30 fps).
 const EQ_FRAME: Duration = Duration::from_millis(33);
+/// A seek that hasn't moved for this long is sent without waiting for a release.
+const SEEK_SETTLE: Duration = Duration::from_millis(500);
 
 /// The Music UI's own animation and seek state.
 #[derive(Debug)]
@@ -55,6 +57,8 @@ pub struct Fx {
     pub anchor: Instant,
     /// The position under the pointer while the progress bar is dragged.
     pub seeking: Option<f32>,
+    /// Counts seek moves, so only the newest one's timer settles the seek.
+    pub seek_generation: u64,
 }
 
 impl Default for Fx {
@@ -66,6 +70,7 @@ impl Default for Fx {
             art: None,
             anchor: Instant::now(),
             seeking: None,
+            seek_generation: 0,
         }
     }
 }
@@ -101,6 +106,9 @@ pub enum Action {
     Drag(f32),
     /// The drag ended: seek there.
     Release,
+    /// The bar hasn't moved since this [`Fx::seek_generation`]: seek there. Iced's slider
+    /// reports no release for the arrow keys or Ctrl + wheel, nor if it goes mid-drag.
+    Settle(u64),
     /// The Music slide's position moves on (only while it shows and music plays).
     Tick,
 }
@@ -286,13 +294,32 @@ impl Island {
         if let Some(timeline) = now.track.as_ref().and_then(|t| t.timeline) {
             self.music.anchor = anchor_for(timeline.reported, unix_ms(), Instant::now());
         }
+        // A seek belongs to the track it was started on.
+        let same_track = match (&self.now_playing.track, &now.track) {
+            (Some(old), Some(new)) => {
+                old.title == new.title && old.artist == new.artist && new.timeline.is_some()
+            }
+            _ => false,
+        };
+        if !same_track {
+            self.music.seeking = None;
+        }
         self.now_playing = now;
     }
 
     pub(super) fn music_action(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::Drag(seconds) => self.music.seeking = Some(seconds),
-            Action::Release => {
+            Action::Drag(seconds) => {
+                self.music.seeking = Some(seconds);
+                self.music.seek_generation += 1;
+                let generation = self.music.seek_generation;
+                return Task::perform(async { tokio::time::sleep(SEEK_SETTLE).await }, move |()| {
+                    Message::Music(Action::Settle(generation))
+                });
+            }
+            // An older move's timer: the bar has moved since.
+            Action::Settle(generation) if generation != self.music.seek_generation => {}
+            Action::Release | Action::Settle(_) => {
                 let Some(seconds) = self.music.seeking.take() else {
                     return Task::none();
                 };

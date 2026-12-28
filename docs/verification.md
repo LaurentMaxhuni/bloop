@@ -1407,3 +1407,19 @@ Not checked:
   look and its region. Ghost buttons now keep muted text under an 8 % glow where the old
   hover brightened the text on a ~12 % step, so a dark-mode Ghost hover (sidebar, "Skip
   setup") is softer than before; that wants a look on screen.
+
+## Fixes: font, seek bar, naps and page fade (2026-12-28)
+
+- Each bug was reproduced by a failing test before its fix:
+  - `the_interface_font_is_one_windows_11_has`: the family the notch asks for is installed
+    (skipped where SegUIVar.ttf is missing).
+  - `closing_the_notch_or_a_new_track_drops_a_seek`. The timer for a seek without a release
+    is covered by `a_seek_without_a_release_settles_by_itself`, written with the fix.
+  - `media_reports_do_not_keep_bloop_awake`. `positions_the_ui_already_knows_are_not_reported`
+    covers which reports are left out; it was written with the fix.
+  - `the_veil_covers_the_words_of_a_new_page` renders a page off screen with the software
+    renderer and reads its pixels (Windows only, no GPU or window). The words were pure
+    white under the veil before the fix.
+- `cargo fmt --check`, clippy and all tests pass with and without `--features dictation`.
+- Not checked: any of it on screen, a real player's reports and seeks, the DirectX 12
+  renderer's pixels, and Linux.

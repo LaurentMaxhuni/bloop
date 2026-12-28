@@ -215,16 +215,19 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Page<'_, Message>
                     viewport,
                 );
             });
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds,
-                    ..renderer::Quad::default()
-                },
-                Color {
-                    a: self.veil.a * state.veil(),
-                    ..self.veil
-                },
-            );
+            // Its own layer: within one, Iced draws quads before text (see `appear`).
+            renderer.with_layer(bounds, |renderer| {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        ..renderer::Quad::default()
+                    },
+                    Color {
+                        a: self.veil.a * state.veil(),
+                        ..self.veil
+                    },
+                );
+            });
         });
     }
 
@@ -282,6 +285,56 @@ mod tests {
         }
         assert!(state.settled(), "stops asking for frames");
         assert_eq!(state.veil(), 0.0);
+    }
+
+    /// Draws white words on black, off screen, and returns the brightest pixel.
+    #[cfg(windows)]
+    fn brightest(offset: f32) -> u8 {
+        use iced::advanced::renderer::Headless;
+        let mut renderer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(<iced::Renderer as Headless>::new(
+                iced::Font::DEFAULT,
+                16.0.into(),
+                Some("tiny-skia"),
+            ))
+            .expect("the software renderer needs no GPU");
+        let mut element: Element<'_, ()> =
+            page(iced::widget::text("HHHH").size(40), 0, Color::BLACK, true);
+        let mut tree = Tree::new(&element);
+        tree.state.downcast_mut::<State>().offset.value = offset;
+        let size = Size::new(160.0, 80.0);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Dark,
+            &renderer::Style {
+                text_color: Color::WHITE,
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(size),
+        );
+        let pixels = renderer.screenshot(Size::new(160, 80), 1.0, Color::BLACK);
+        pixels
+            .chunks_exact(4)
+            .map(|p| p[0].max(p[1]).max(p[2]))
+            .max()
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_veil_covers_the_words_of_a_new_page() {
+        assert!(brightest(0.0) > 200, "a settled page shows its words");
+        let starting = brightest(RISE);
+        assert!(starting < 100, "words show through the veil: {starting}");
     }
 
     #[test]

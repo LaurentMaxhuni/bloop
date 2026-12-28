@@ -7,11 +7,11 @@ use iced::{
 };
 
 pub const REGULAR: Font = Font {
-    family: Family::Name("Segoe UI Variable Text"),
+    family: Family::Name("Segoe UI Variable"),
     ..Font::DEFAULT
 };
 pub const MEDIUM: Font = Font {
-    family: Family::Name("Segoe UI Variable Text"),
+    family: Family::Name("Segoe UI Variable"),
     weight: Weight::Semibold,
     ..Font::DEFAULT
 };
@@ -497,6 +497,34 @@ pub fn separator(t: Tokens) -> impl Fn(&Theme) -> container::Style {
 mod tests {
     use super::*;
     use bloop::config::Accent;
+
+    /// Iced matches the family in the font file itself, not the "Segoe UI Variable Text"
+    /// alias Windows shows, and an unknown name falls back without a word.
+    #[cfg(windows)]
+    #[test]
+    fn the_interface_font_is_one_windows_11_has() {
+        if !std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
+            return; // Windows 10 falls back to Segoe UI.
+        }
+        // The lock is let go before any assert, so a failure can't poison other tests.
+        let names: Vec<String> = iced::advanced::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .raw()
+            .db()
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        for font in [REGULAR, MEDIUM] {
+            let Family::Name(wanted) = font.family else {
+                panic!("a named family");
+            };
+            assert!(
+                names.iter().any(|name| name == wanted),
+                "no installed font is called {wanted:?}"
+            );
+        }
+    }
 
     #[test]
     fn lerp_ends_are_the_themes() {

@@ -1737,6 +1737,57 @@ fn timeline_from(
     })
 }
 
+/// Whether the UI needs `now`, given the last report it got. Players repeat their position
+/// every few seconds; one the UI has already worked out for itself is left out, so a closed
+/// notch isn't redrawn for it. `exact` takes any difference (after a seek, whose outcome the
+/// UI has only guessed).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn worth_reporting(last: Option<&NowPlaying>, now: &NowPlaying, exact: bool) -> bool {
+    let Some(last) = last else {
+        return true;
+    };
+    if last == now {
+        return false;
+    }
+    if exact || last.volume != now.volume {
+        return true;
+    }
+    let (Some(a), Some(b)) = (&last.track, &now.track) else {
+        return true;
+    };
+    let (Some(from), Some(to)) = (a.timeline, b.timeline) else {
+        return true;
+    };
+    let same_details = Track {
+        timeline: None,
+        ..a.clone()
+    } == Track {
+        timeline: None,
+        ..b.clone()
+    };
+    !(same_details && expected(&from, &to, b.playing))
+}
+
+/// Whether `to` is where `from` would have got to by itself, within a second.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expected(from: &Timeline, to: &Timeline, playing: bool) -> bool {
+    if from.reported <= 0
+        || to.reported <= 0
+        || from.can_seek != to.can_seek
+        || from.rate != to.rate
+        || (from.duration - to.duration).abs() > 0.5
+    {
+        return false;
+    }
+    let moved = if playing {
+        (to.reported - from.reported) as f32 / 1000.0 * from.rate
+    } else {
+        0.0
+    };
+    let position = (from.position + moved).clamp(0.0, from.duration);
+    (position - to.position).abs() < 1.0
+}
+
 /// A media control from the UI.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1829,6 +1880,8 @@ fn media_loop(
     // The current session's art, read when its details change (never on a timer).
     let mut art: Option<Art> = None;
     let mut last: Option<NowPlaying> = None;
+    // A seek was sent and nothing has been reported since.
+    let mut seeked = false;
     // The session `MediaControl::Pause` paused, which `Play` resumes.
     let mut paused: Option<Session> = None;
     let mut next = Some(MediaSignal::Changed);
@@ -1868,7 +1921,10 @@ fn media_loop(
                     }
                     Ok(())
                 }
-                (MediaControl::Seek(seconds), Some(s)) => seek(s, seconds),
+                (MediaControl::Seek(seconds), Some(s)) => {
+                    seeked = true;
+                    seek(s, seconds)
+                }
                 _ => Ok(()),
             };
             if let Err(error) = result {
@@ -1931,7 +1987,8 @@ fn media_loop(
             track: track.filter(|t| !t.title.is_empty()),
             volume: read_volume(),
         };
-        if last.as_ref() != Some(&now) {
+        if worth_reporting(last.as_ref(), &now, seeked) {
+            seeked = false;
             last = Some(now.clone());
             if events.send(Event::Media(now)).is_err() {
                 return Ok(());
@@ -2746,6 +2803,47 @@ mod tests {
         assert!(super::timeline_from(0, 0, 5, 0, 1.0, true).is_none());
         let t = super::timeline_from(0, 100_000_000, 0, 0, f32::NAN, true).unwrap();
         assert_eq!(t.rate, 1.0);
+    }
+
+    #[test]
+    fn positions_the_ui_already_knows_are_not_reported() {
+        use super::{NowPlaying, Timeline, Track, worth_reporting};
+        let at = |position: f32, reported: i64| NowPlaying {
+            track: Some(Track {
+                title: "Song".into(),
+                playing: true,
+                timeline: Some(Timeline {
+                    position,
+                    duration: 180.0,
+                    reported,
+                    rate: 1.0,
+                    can_seek: true,
+                }),
+                ..Track::default()
+            }),
+            volume: Some((0.5, false)),
+        };
+        let last = at(30.0, 100_000);
+        let worth = |now: &NowPlaying| worth_reporting(Some(&last), now, false);
+        assert!(worth_reporting(None, &last, false), "the first report");
+        assert!(!worth(&last), "nothing new");
+        assert!(!worth(&at(35.2, 105_000)), "five seconds on, as expected");
+        assert!(worth(&at(90.0, 105_000)), "someone sought in the player");
+        assert!(worth(&at(30.0, 105_000)), "stalled");
+        assert!(worth(&at(35.0, 0)), "no report time to go by");
+        assert!(
+            worth_reporting(Some(&last), &at(35.2, 105_000), true),
+            "after a seek even an expected position corrects the UI's guess"
+        );
+        let mut paused = at(35.0, 105_000);
+        paused.track.as_mut().unwrap().playing = false;
+        assert!(worth(&paused), "paused");
+        let mut next = at(35.0, 105_000);
+        next.track.as_mut().unwrap().title = "Another".into();
+        assert!(worth(&next), "another track");
+        let mut louder = at(35.0, 105_000);
+        louder.volume = Some((0.6, false));
+        assert!(worth(&louder), "volume");
     }
 
     #[cfg(windows)]
