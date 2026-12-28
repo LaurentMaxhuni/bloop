@@ -1,3 +1,28 @@
+use crate::{
+    config::{Config, Provider, Wire, validate_endpoint},
+    model::{ChatMessage, MAX_OUTPUT},
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const MAX_FRAME: usize = 256 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Protocol(String),
+    #[error("{message}")]
+    Http { status: u16, message: String },
+    #[error("Provider connection failed: {0}")]
+    Network(#[source] reqwest::Error),
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Network(error.without_url())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
     Delta(String),
@@ -604,29 +629,5 @@ mod tests {
         let error = decoder.push(b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\"}}}\n\n").unwrap_err();
         assert!(error.to_string().contains("Manage usage"));
         assert!(decoder.finish().is_err());
-    }
-}
-use crate::{
-    config::{Config, Provider, Wire, validate_endpoint},
-    model::{ChatMessage, MAX_OUTPUT},
-};
-use serde_json::{Value, json};
-use std::time::Duration;
-
-const MAX_FRAME: usize = 256 * 1024;
-
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("{0}")]
-    Protocol(String),
-    #[error("{message}")]
-    Http { status: u16, message: String },
-    #[error("Provider connection failed: {0}")]
-    Network(#[source] reqwest::Error),
-}
-
-impl From<reqwest::Error> for Error {
-    fn from(error: reqwest::Error) -> Self {
-        Self::Network(error.without_url())
     }
 }
